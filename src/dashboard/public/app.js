@@ -1,48 +1,254 @@
 'use strict';
 
-const REFRESH_MS = 2000;
+let csrfToken = null;
+let users = [];
 
-function setValue(id, text, tone) {
+async function api(path, { method = 'GET', body } = {}) {
+  const headers = { accept: 'application/json' };
+  if (body !== undefined) headers['content-type'] = 'application/json';
+  if (csrfToken && method !== 'GET') headers['x-csrf-token'] = csrfToken;
+
+  const response = await fetch(path, {
+    method,
+    headers,
+    credentials: 'same-origin',
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+
+  if (response.status === 401) {
+    window.location.href = '/login';
+    throw new Error('session expired');
+  }
+
+  const data = response.status === 204 ? null : await response.json().catch(() => null);
+  if (!response.ok) {
+    const error = new Error(data?.message || `HTTP ${response.status}`);
+    error.status = response.status;
+    throw error;
+  }
+  return data;
+}
+
+function setText(id, text, tone) {
   const node = document.getElementById(id);
   if (!node) return;
   node.textContent = text;
-  node.className = tone ? `value ${tone}` : 'value';
+  if (tone) node.className = `value ${tone}`;
 }
 
-async function refresh() {
+async function refreshStatus() {
   try {
-    const response = await fetch('/api/status', { headers: { accept: 'application/json' } });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    const status = await response.json();
-
-    setValue('control-status', 'online', 'ok');
+    const status = await api('/api/status');
+    setText('control-status', 'online', 'ok');
     document.getElementById('control-version').textContent = `v${status.version} · phase ${status.phase}`;
 
     const proxy = status.proxy || {};
     if (proxy.connected && proxy.fresh) {
-      setValue('proxy-status', 'online', 'ok');
+      setText('proxy-status', 'online', 'ok');
       document.getElementById('proxy-pid').textContent = proxy.pid ? `pid ${proxy.pid}` : '';
     } else if (proxy.connected) {
-      setValue('proxy-status', 'stale', 'warn');
+      setText('proxy-status', 'stale', 'warn');
       document.getElementById('proxy-pid').textContent = 'no recent snapshot';
     } else {
-      setValue('proxy-status', 'offline', 'bad');
+      setText('proxy-status', 'offline', 'bad');
       document.getElementById('proxy-pid').textContent = 'not connected to control IPC';
     }
 
-    setValue('proxy-connections', String(proxy.connections ?? 0));
+    setText('proxy-connections', String(proxy.connections ?? 0));
     const protocols = proxy.byProtocol || {};
     const parts = Object.entries(protocols).map(([name, count]) => `${name}: ${count}`);
     document.getElementById('proxy-protocols').textContent = parts.length ? parts.join(' · ') : 'idle';
 
-    setValue('db-status', status.db?.ok ? 'ready' : 'error', status.db?.ok ? 'ok' : 'bad');
-
+    setText('user-count', String(status.auth?.users ?? 0));
+    document.getElementById('db-status').textContent = status.db?.ok ? 'database ready' : 'database error';
     document.getElementById('last-updated').textContent = `updated ${new Date(status.time).toLocaleTimeString()}`;
   } catch (err) {
-    setValue('control-status', 'unreachable', 'bad');
-    document.getElementById('control-version').textContent = err.message;
+    if (err.status !== 401) setText('proxy-status', 'error', 'bad');
   }
 }
 
-refresh();
-setInterval(refresh, REFRESH_MS);
+function cell(row, text, className) {
+  const td = document.createElement('td');
+  td.textContent = text;
+  if (className) td.className = className;
+  row.appendChild(td);
+  return td;
+}
+
+function actionButton(label, action, id, extraClass = '') {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = `btn btn-small ${extraClass}`.trim();
+  button.textContent = label;
+  button.dataset.action = action;
+  button.dataset.id = String(id);
+  return button;
+}
+
+function renderUsers(list) {
+  const body = document.getElementById('users-body');
+  body.textContent = '';
+
+  if (!list.length) {
+    const row = document.createElement('tr');
+    const td = cell(row, 'No proxy users yet. Create one above.', 'hint');
+    td.colSpan = 5;
+    body.appendChild(row);
+    return;
+  }
+
+  for (const user of list) {
+    const row = document.createElement('tr');
+
+    cell(row, user.username, 'mono');
+
+    const statusCell = document.createElement('td');
+    const badge = document.createElement('span');
+    badge.className = `badge ${user.enabled ? 'badge-ok' : 'badge-off'}`;
+    badge.textContent = user.enabled ? 'enabled' : 'disabled';
+    statusCell.appendChild(badge);
+    row.appendChild(statusCell);
+
+    cell(row, user.note || '—', 'hint');
+    cell(row, new Date(user.createdAt).toLocaleDateString(), 'hint');
+
+    const actions = document.createElement('td');
+    actions.className = 'row-actions';
+    actions.appendChild(actionButton('Rotate', 'rotate', user.id));
+    actions.appendChild(actionButton(user.enabled ? 'Disable' : 'Enable', 'toggle', user.id));
+    actions.appendChild(actionButton('Delete', 'delete', user.id, 'btn-danger'));
+    row.appendChild(actions);
+
+    body.appendChild(row);
+  }
+}
+
+async function loadUsers() {
+  const data = await api('/api/users');
+  users = data.users || [];
+  renderUsers(users);
+}
+
+async function loadAudit() {
+  const data = await api('/api/audit?limit=25');
+  const list = document.getElementById('audit-list');
+  list.textContent = '';
+
+  if (!data.entries?.length) {
+    const item = document.createElement('li');
+    item.className = 'hint';
+    item.textContent = 'No events yet.';
+    list.appendChild(item);
+    return;
+  }
+
+  for (const entry of data.entries) {
+    const item = document.createElement('li');
+    const time = document.createElement('time');
+    time.textContent = new Date(entry.ts).toLocaleString();
+    const action = document.createElement('span');
+    action.className = 'mono';
+    action.textContent = entry.action;
+    const target = document.createElement('span');
+    target.className = 'hint';
+    target.textContent = entry.target ? `· ${entry.target}` : '';
+    item.append(time, action, target);
+    list.appendChild(item);
+  }
+}
+
+function showToken(token) {
+  document.getElementById('token-value').textContent = token;
+  document.getElementById('token-panel').hidden = false;
+}
+
+async function onCreateUser(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const errorBox = document.getElementById('create-error');
+  errorBox.hidden = true;
+
+  const data = new FormData(form);
+  try {
+    const result = await api('/api/users', {
+      method: 'POST',
+      body: { username: data.get('username'), note: data.get('note') },
+    });
+    form.reset();
+    showToken(result.token);
+    await loadUsers();
+    await refreshStatus();
+  } catch (err) {
+    errorBox.textContent = err.message;
+    errorBox.hidden = false;
+  }
+}
+
+async function onUserAction(event) {
+  const button = event.target.closest('button[data-action]');
+  if (!button) return;
+
+  const id = Number(button.dataset.id);
+  const user = users.find((entry) => entry.id === id);
+  if (!user) return;
+
+  try {
+    if (button.dataset.action === 'rotate') {
+      if (!window.confirm(`Rotate the token for "${user.username}"? The old token stops working immediately.`)) return;
+      const result = await api(`/api/users/${id}/rotate-token`, { method: 'POST' });
+      showToken(result.token);
+    } else if (button.dataset.action === 'toggle') {
+      await api(`/api/users/${id}`, { method: 'PATCH', body: { enabled: !user.enabled } });
+    } else if (button.dataset.action === 'delete') {
+      if (!window.confirm(`Delete "${user.username}"? This cannot be undone.`)) return;
+      await api(`/api/users/${id}`, { method: 'DELETE' });
+    }
+    await loadUsers();
+    await loadAudit();
+    await refreshStatus();
+  } catch (err) {
+    window.alert(err.message);
+  }
+}
+
+async function logout() {
+  try {
+    await api('/api/auth/logout', { method: 'POST' });
+  } finally {
+    window.location.href = '/login';
+  }
+}
+
+async function init() {
+  try {
+    const session = await api('/api/auth/session');
+    csrfToken = session.csrfToken;
+    document.getElementById('admin-name').textContent = session.user.username;
+  } catch {
+    return;
+  }
+
+  document.getElementById('create-user-form').addEventListener('submit', onCreateUser);
+  document.getElementById('users-body').addEventListener('click', onUserAction);
+  document.getElementById('logout').addEventListener('click', logout);
+  document.getElementById('refresh-users').addEventListener('click', () => loadUsers().catch((e) => window.alert(e.message)));
+  document.getElementById('refresh-audit').addEventListener('click', () => loadAudit().catch((e) => window.alert(e.message)));
+
+  document.getElementById('close-token').addEventListener('click', () => {
+    document.getElementById('token-panel').hidden = true;
+  });
+  document.getElementById('copy-token').addEventListener('click', async () => {
+    const token = document.getElementById('token-value').textContent;
+    try {
+      await navigator.clipboard.writeText(token);
+      document.getElementById('copy-token').textContent = 'Copied';
+    } catch {
+      window.prompt('Copy the token:', token);
+    }
+  });
+
+  await Promise.allSettled([refreshStatus(), loadUsers(), loadAudit()]);
+  setInterval(refreshStatus, 3000);
+}
+
+init();

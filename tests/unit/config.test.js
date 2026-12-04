@@ -45,14 +45,14 @@ test('refuses LAN binding without allowLan', () => {
   );
 });
 
-test('refuses LAN binding without authentication', () => {
+test('refuses LAN binding without a legacy auth gate', () => {
   assert.throws(
     () =>
       validateConfig({
         proxy: { http: { bindHost: '0.0.0.0' } },
         security: { allowLan: true },
       }),
-    /without authentication/
+    /without a legacy auth gate/
   );
 });
 
@@ -72,7 +72,7 @@ test('open-proxy override is explicit', () => {
   assert.equal(config.security.allowOpenProxy, true);
 });
 
-test('dashboard must stay on loopback until admin auth exists', () => {
+test('dashboard must stay on loopback until remote access is hardened', () => {
   assert.throws(
     () => validateConfig({ control: { bindHost: '0.0.0.0' } }),
     /bind control.bindHost to loopback/

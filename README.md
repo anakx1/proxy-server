@@ -1,20 +1,21 @@
 # Personal Proxy Management Platform
 
 A self-hosted proxy platform for Termux/Android (and any Node.js host), built in
-phases. Phase 0 was inspection and planning; **Phase 1 (foundation) is complete**.
+phases. Phase 0 was inspection and planning; **Phases 1 (foundation) and 2
+(identity) are complete**.
 
-The proxy still works exactly as before, but it now runs inside a two-process
-architecture with a control plane, SQLite persistence, IPC, structured logging
-and a test suite.
+The proxy runs inside a two-process architecture with a control plane, SQLite
+persistence, IPC, structured logging, per-user proxy tokens, admin sessions and
+a management dashboard.
 
 ## Status
 
 | Phase | Scope | Status |
 |---|---|---|
 | 0 | Inspection, threat model, architecture plan | ✅ done |
-| 1 | Foundation: config, DB/migrations, logging, process split, IPC, tests | ✅ **done** |
-| 2 | Users, per-user auth, admin sessions | next |
-| 3 | Destination policy: SSRF/private-IP/port rules, limits, bans | planned |
+| 1 | Foundation: config, DB/migrations, logging, process split, IPC, tests | ✅ done |
+| 2 | Users, per-user auth, admin sessions, management UI | ✅ **done** |
+| 3 | Destination policy: SSRF/private-IP/port rules, limits, bans | next |
 | 4 | SOCKS5 engine | planned |
 | 5 | Live monitoring and bandwidth | planned |
 | 6 | Dashboard UI | planned |
@@ -22,8 +23,8 @@ and a test suite.
 | 8 | Security hardening, audit UI, dashboard TLS | planned |
 | 9 | Termux deployment (boot, wake lock, supervisor) | planned |
 
-Not implemented yet: SOCKS5, user accounts, dashboard login, analytics. Do not
-assume otherwise.
+Not implemented yet: SOCKS5, destination policy, analytics/history, dashboard
+TLS, and Termux boot integration. Do not assume otherwise.
 
 ## Architecture
 
@@ -33,7 +34,7 @@ supervisor
 └─ proxyd     HTTP/HTTPS proxy engine (no database access)
 
 controld ◄── unix socket (run/control.sock) ──► proxyd
-              token auth · 1 s snapshots · commands
+              token auth · 1 s snapshots · auth-state push · commands
 ```
 
 Why two processes:
@@ -41,8 +42,8 @@ Why two processes:
 - `node:sqlite` is synchronous. Keeping it out of the proxy process means a slow
   query can never stall a tunnel.
 - Restarting the dashboard cannot drop proxy connections.
-- If `controld` stops, `proxyd` keeps serving with its last config; metrics are
-  dropped rather than buffered without bound.
+- If `controld` stops, `proxyd` keeps serving with its last config and auth
+  snapshot; metrics are dropped rather than buffered without bound.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the IPC protocol, data
 flow and module responsibilities.
@@ -58,7 +59,7 @@ flow and module responsibilities.
 ```bash
 cd ~/proxy-server
 npm install
-npm test          # 28 unit + integration tests
+npm test          # 47 unit + integration tests
 ```
 
 ## Run
@@ -76,9 +77,9 @@ node server.js
 ### Full platform
 
 ```bash
-npm run migrate            # create/upgrade data/proxy.db
+npm run migrate            # optional: create/upgrade data/proxy.db
 npm run start:platform     # supervisor in the foreground (Ctrl+C stops both)
-npm run status             # ask the control plane for JSON status
+npm run status             # liveness + local database counts
 ```
 
 Or in the background:
@@ -94,13 +95,38 @@ scripts/stop.sh
 | Dashboard / API | `127.0.0.1:8081` |
 | SOCKS5 | disabled (Phase 4) |
 
-Use the proxy:
+### First run
 
-```bash
-curl -x http://127.0.0.1:8080 https://example.com/
+There are no default credentials. On the first start with an empty database,
+`controld` prints a one-time setup token to the console (or to
+`data/supervisor.log` when started with `scripts/start.sh`):
+
+```
+First-run setup required.
+Open:  http://127.0.0.1:8081/setup
+Token: ppp_…
+Expires: …
 ```
 
-Dashboard: <http://127.0.0.1:8081/> — Phase 1 placeholder showing live status.
+Open `/setup`, enter the token, and create the administrator account. The token
+is stored hashed, expires after 30 minutes, and is invalidated when used or when
+the control plane restarts.
+
+Then sign in at <http://127.0.0.1:8081/> and create a **proxy user**. The access
+token is shown exactly once; give it to the device that will use the proxy.
+
+### Use the proxy
+
+Proxy users authenticate with HTTP Basic using their username and the generated
+token as the password:
+
+```bash
+curl -x http://phone:ppp_your_token_here@127.0.0.1:8080 https://example.com/
+```
+
+In a client, set the proxy to `127.0.0.1:8080` and use the same username/token.
+Only the SHA-256 hash of each token is stored; the plaintext cannot be recovered.
+Rotating a token invalidates the old one immediately.
 
 ## Configuration
 
@@ -111,7 +137,7 @@ Unknown keys are rejected so typos fail loudly.
 |---|---|---|
 | `PORT` / `PROXY_HTTP_PORT` | `8080` | HTTP proxy port |
 | `HOST` / `PROXY_HTTP_HOST` | `127.0.0.1` | HTTP proxy bind address |
-| `PROXY_AUTH` | *(empty)* | Temporary shared Basic-auth credential |
+| `PROXY_AUTH` | *(empty)* | Legacy only: shared Basic credential for `node server.js`; ignored by the platform proxy |
 | `PROXY_HTTP_IDLE_TIMEOUT_MS` | `30000` | Tunnel/upstream inactivity timeout |
 | `PROXY_HTTP_CONNECT_TIMEOUT_MS` | `10000` | Upstream connect timeout |
 | `CONTROL_PORT` | `8081` | Dashboard/API port |
@@ -120,28 +146,57 @@ Unknown keys are rejected so typos fail loudly.
 | `LOG_LEVEL` | `info` | `fatal…trace` or `silent` |
 | `LOG_FILE` | *(empty)* | Also append JSON logs to a file |
 | `ALLOW_LAN` | `false` | Permit non-loopback proxy binding |
-| `ALLOW_OPEN_PROXY` | `false` | Explicitly allow LAN binding without auth (dangerous) |
+| `ALLOW_OPEN_PROXY` | `false` | Explicitly allow LAN binding without the legacy auth gate (dangerous; the platform proxy still requires tokens) |
 
 ### Startup safety guards
 
 The process **refuses to start** when:
 
 - the proxy binds a non-loopback address without `ALLOW_LAN=true`;
-- LAN binding has no `PROXY_AUTH` (unless `ALLOW_OPEN_PROXY=true`);
-- the dashboard binds anything other than loopback (no admin auth yet);
+- LAN binding has no `PROXY_AUTH` (unless `ALLOW_OPEN_PROXY=true`) — this is a
+  legacy gate; the platform proxy still enforces per-user tokens and does not
+  accept `PROXY_AUTH` itself;
+- the dashboard binds anything other than loopback (remote dashboard access and
+  TLS are Phase 8);
 - SOCKS5 is enabled on a non-loopback address (no SOCKS5 auth yet).
 
 This is deliberate: an accidentally open proxy is worse than a failed start.
 
+## Authentication model
+
+Two separate credential systems:
+
+- **Proxy users** authenticate to `proxyd` with `username:token` over HTTP Basic
+  (and later SOCKS5). Tokens are generated (`ppp_…`), shown once, and stored only
+  as SHA-256 hashes. `controld` pushes a revisioned snapshot of enabled users to
+  `proxyd` over IPC, so the proxy verifies requests without database access or
+  slow password hashing. Disabling a user or rotating a token takes effect on the
+  next request.
+- **Administrators** authenticate to the dashboard with a scrypt password. Login
+  creates a server-side session (HttpOnly, `SameSite=Strict`, 12 h absolute /
+  2 h idle) plus a per-session CSRF token required for mutations. Failed logins
+  are throttled per IP and username. Admin actions are written to `audit_log`.
+
+The dashboard is still loopback-only; do not expose it to the LAN until the TLS
+and remote-access hardening phase.
+
 ## HTTP API
 
-| Endpoint | Description |
-|---|---|
-| `GET /healthz` | Liveness probe |
-| `GET /api/status` | Version, DB health, proxy connection state, live counts |
-
-The dashboard has **no authentication in Phase 1** and is therefore restricted
-to loopback by configuration. Do not expose it to the LAN yet.
+| Endpoint | Access | Description |
+|---|---|---|
+| `GET /healthz` | public | Liveness probe |
+| `GET /api/setup/status` | public | Whether first-run setup is required |
+| `POST /api/setup` | setup token | Create the first administrator |
+| `POST /api/auth/login` | public, throttled | Start an admin session |
+| `GET /api/auth/session` | admin | Current admin + CSRF token |
+| `POST /api/auth/logout` | admin + CSRF | Revoke the session |
+| `GET /api/status` | admin | Version, DB/auth state, proxy connection state |
+| `GET /api/users` | admin | List proxy users (never token hashes) |
+| `POST /api/users` | admin + CSRF | Create a user; returns the token once |
+| `PATCH /api/users/:id` | admin + CSRF | Enable/disable or change the note |
+| `POST /api/users/:id/rotate-token` | admin + CSRF | Issue a new token |
+| `DELETE /api/users/:id` | admin + CSRF | Delete a user |
+| `GET /api/audit?limit=50` | admin | Recent audit events |
 
 ## Tests
 
@@ -153,7 +208,12 @@ to loopback by configuration. Do not expose it to the LAN yet.
 - migrations (idempotent, checksum drift detection, WAL);
 - online backup and restore;
 - HTTP forwarding, auth (`407`/`200`), CONNECT tunneling, invalid CONNECT ports;
-- control plane health/status, IPC token auth and proxy snapshots.
+- per-user proxy tokens: accept/reject, case handling, revocation, CONNECT auth;
+- scrypt password hashing, rehash detection and policy;
+- setup-token lifecycle (single use, expiry, hash-only storage);
+- login throttling;
+- admin setup/login/logout, session cookies, CSRF enforcement, user CRUD and audit;
+- IPC token auth, auth-state push and proxy snapshots.
 
 ## Termux notes
 
@@ -170,20 +230,21 @@ to loopback by configuration. Do not expose it to the LAN yet.
 server.js                 legacy-compatible entrypoint
 src/index.js              proxyd | controld | supervisor | migrate | status
 src/proxy/                HTTP/CONNECT engine, registry, parser
-src/control/              Express control plane + unix-socket IPC
-src/db/                   node:sqlite connection, migrations, backup
+src/auth/                 proxy tokens, scrypt, sessions, CSRF, setup, throttle
+src/control/              Express control plane, API routes, unix-socket IPC
+src/db/                   node:sqlite connection, migrations, backup, repositories
 src/config/               config loader
 src/logging/              pino logger with redaction
-src/dashboard/public/     Phase 1 placeholder UI
+src/dashboard/public/     login, setup and management UI
 scripts/                  supervisor, start/stop
 tests/                    unit + integration tests
 ```
 
 ## Roadmap
 
-Phase 2 adds per-user credentials and admin sessions. Phase 3 adds destination
-validation (SSRF/private-IP/port policy), limits and bans. SOCKS5 follows in
-Phase 4, then monitoring, dashboard, analytics, hardening and Termux deployment.
+Phase 3 adds destination validation (SSRF/private-IP/port policy), connection
+limits and bans. SOCKS5 follows in Phase 4, then monitoring, the full dashboard,
+analytics, hardening/TLS and Termux deployment.
 
 ## License
 

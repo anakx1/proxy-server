@@ -24,10 +24,14 @@ function ensureInstanceId(db) {
   return id;
 }
 
+function deleteMeta(db, key) {
+  db.prepare('DELETE FROM app_meta WHERE key = ?').run(key);
+}
+
 function recordAudit(db, { actorType = 'system', actorId = null, action, target = null, detail = null, ip = null }) {
   db.prepare(
     'INSERT INTO audit_log (ts, actor_type, actor_id, action, target, detail_json, ip) VALUES (?, ?, ?, ?, ?, ?, ?)'
   ).run(Date.now(), actorType, actorId, action, target, detail ? JSON.stringify(detail) : null, ip);
 }
 
-module.exports = { getMeta, setMeta, ensureInstanceId, recordAudit };
+module.exports = { getMeta, setMeta, deleteMeta, ensureInstanceId, recordAudit };

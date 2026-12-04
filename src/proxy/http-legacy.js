@@ -9,7 +9,8 @@
  *   - invalid CONNECT ports return 400 instead of throwing and killing the process
  *   - logging is structured and credentials are never logged
  *
- * Destination policy, per-user auth and rate limiting arrive in Phase 3.
+ * The platform injects a per-user token authenticator; destination policy and
+ * rate limiting arrive in Phase 3.
  */
 
 const http = require('node:http');
@@ -83,33 +84,51 @@ function endSocket(socket, statusLine) {
   else socket.destroy();
 }
 
-function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry } = {}) {
+/**
+ * Legacy shared-secret authenticator used by the standalone `server.js`
+ * entrypoint. The platform proxy uses ProxyAuthState (per-user tokens) instead.
+ */
+function createLegacyAuthenticator(secret) {
+  const expected = secret || '';
+  return {
+    required: Boolean(expected),
+    authorize(req) {
+      if (!expected) return { ok: true, user: null };
+
+      const provided = basicCredentials(req.headers['proxy-authorization']);
+      if (provided === null || !safeEqual(provided, expected)) {
+        return { ok: false, reason: 'invalid credentials' };
+      }
+
+      const separator = provided.indexOf(':');
+      const username = separator === -1 ? null : provided.slice(0, separator);
+      return { ok: true, user: username ? { id: null, username } : null };
+    },
+  };
+}
+
+function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry, authenticator } = {}) {
   if (!config?.proxy?.http) throw new Error('createHttpProxyServer requires config.proxy.http');
 
   const httpConfig = config.proxy.http;
   const log = logger.child ? logger.child({ component: 'http-proxy' }) : logger;
-  const expectedAuth = httpConfig.legacyAuth || '';
+  const auth = authenticator || createLegacyAuthenticator(httpConfig.legacyAuth);
 
   const server = http.createServer((req, res) => handleRequest(req, res));
   const sockets = new Set();
 
-  function isAuthorized(req) {
-    if (!expectedAuth) return true;
-    const provided = basicCredentials(req.headers['proxy-authorization']);
-    return provided !== null && safeEqual(provided, expectedAuth);
-  }
-
   function handleRequest(req, res) {
     const started = Date.now();
     const clientIp = req.socket?.remoteAddress || null;
+    const authResult = auth.authorize(req);
 
-    if (!isAuthorized(req)) {
+    if (!authResult.ok) {
       res.writeHead(407, {
         'Proxy-Authenticate': 'Basic realm="proxy"',
         'Content-Type': 'text/plain; charset=utf-8',
       });
       res.end('Proxy authentication required\n');
-      log.warn({ clientIp, method: req.method }, 'proxy authentication failed');
+      log.warn({ clientIp, method: req.method, reason: authResult.reason }, 'proxy authentication failed');
       return;
     }
 
@@ -150,6 +169,7 @@ function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry } = {}) 
 
     const entryId = registry?.add({
       protocol: 'http',
+      user: authResult.user?.username || null,
       clientIp,
       destHost: target.hostname,
       destPort: Number(target.port) || 80,
@@ -162,7 +182,14 @@ function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry } = {}) 
       logged = true;
       if (entryId) registry.remove(entryId);
       log.info(
-        { clientIp, method: req.method, url: target.href, status, durationMs: Date.now() - started },
+        {
+          clientIp,
+          user: authResult.user?.username || null,
+          method: req.method,
+          url: target.href,
+          status,
+          durationMs: Date.now() - started,
+        },
         'http request'
       );
     };
@@ -197,10 +224,14 @@ function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry } = {}) 
   server.on('connect', (req, clientSocket, head) => {
     const started = Date.now();
     const clientIp = clientSocket.remoteAddress || null;
+    const authResult = auth.authorize(req);
 
-    if (!isAuthorized(req)) {
-      endSocket(clientSocket, 'HTTP/1.1 407 Proxy Authentication Required');
-      log.warn({ clientIp }, 'CONNECT authentication failed');
+    if (!authResult.ok) {
+      endSocket(
+        clientSocket,
+        'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="proxy"'
+      );
+      log.warn({ clientIp, reason: authResult.reason }, 'CONNECT authentication failed');
       return;
     }
 
@@ -223,6 +254,7 @@ function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry } = {}) 
 
     const entryId = registry?.add({
       protocol: 'connect',
+      user: authResult.user?.username || null,
       clientIp,
       destHost: host,
       destPort: port,
@@ -241,7 +273,17 @@ function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry } = {}) 
       if (logged) return;
       logged = true;
       if (entryId) registry.remove(entryId);
-      log.info({ clientIp, destHost: host, destPort: port, status, durationMs: Date.now() - started }, 'connect tunnel');
+      log.info(
+        {
+          clientIp,
+          user: authResult.user?.username || null,
+          destHost: host,
+          destPort: port,
+          status,
+          durationMs: Date.now() - started,
+        },
+        'connect tunnel'
+      );
     };
 
     upstream.on('connect', () => {
@@ -324,8 +366,8 @@ function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry } = {}) 
     start,
     stop,
     address: () => server.address(),
-    isAuthorized,
+    authorize: (req) => auth.authorize(req),
   };
 }
 
-module.exports = { createHttpProxyServer, stripHopByHop, safeEqual };
+module.exports = { createHttpProxyServer, createLegacyAuthenticator, stripHopByHop, safeEqual };

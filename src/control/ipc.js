@@ -89,11 +89,12 @@ function attachLineReader(socket, { onLine, onError }) {
  * exposes live snapshots plus request/response commands.
  */
 class ControlIpcServer {
-  constructor({ socketPath, tokenPath, logger, snapshotTtlMs = 5000 }) {
+  constructor({ socketPath, tokenPath, logger, snapshotTtlMs = 5000, getAuthState } = {}) {
     this.socketPath = socketPath;
     this.tokenPath = tokenPath;
     this.logger = logger;
     this.snapshotTtlMs = snapshotTtlMs;
+    this.getAuthState = getAuthState;
     this.server = null;
     this.socket = null;
     this.hello = null;
@@ -190,10 +191,14 @@ class ControlIpcServer {
     switch (message.type) {
       case 'hello':
         this.hello = { pid: message.pid, startedAt: message.startedAt, receivedAt: Date.now() };
+        this.#sendAuthState(socket);
         return;
       case 'snapshot':
         this.snapshot = message;
         this.lastSnapshotAt = Date.now();
+        return;
+      case 'auth-state-ack':
+        this.logger?.debug({ revision: message.revision }, 'proxy acknowledged auth state');
         return;
       case 'result': {
         const pending = this.pending.get(message.id);
@@ -206,6 +211,23 @@ class ControlIpcServer {
       default:
         this.logger?.debug({ type: message.type }, 'ignoring unknown IPC message');
     }
+  }
+
+  #sendAuthState(socket) {
+    if (!this.getAuthState) return false;
+    try {
+      const state = this.getAuthState();
+      return state ? writeJson(socket, { type: 'auth-state', ...state }) : false;
+    } catch (err) {
+      this.logger?.error({ err }, 'failed to build auth state');
+      return false;
+    }
+  }
+
+  /** Push a fresh auth snapshot after a user/token change. */
+  broadcastAuthState() {
+    if (!this.socket) return false;
+    return this.#sendAuthState(this.socket);
   }
 
   getStatus() {
@@ -274,12 +296,13 @@ class ControlIpcServer {
  * live data is more useful than stale data, and memory stays bounded.
  */
 class ProxyIpcClient {
-  constructor({ socketPath, tokenPath, logger, getSnapshot, onCommand, intervalMs = 1000 }) {
+  constructor({ socketPath, tokenPath, logger, getSnapshot, onCommand, onAuthState, intervalMs = 1000 }) {
     this.socketPath = socketPath;
     this.tokenPath = tokenPath;
     this.logger = logger;
     this.getSnapshot = getSnapshot;
     this.onCommand = onCommand;
+    this.onAuthState = onAuthState;
     this.intervalMs = intervalMs;
     this.socket = null;
     this.timer = null;
@@ -314,6 +337,16 @@ class ProxyIpcClient {
           this.timer = setInterval(() => this.#sendSnapshot(), this.intervalMs);
           if (typeof this.timer.unref === 'function') this.timer.unref();
           this.logger?.info('connected to control IPC');
+          return;
+        }
+
+        if (message.type === 'auth-state') {
+          try {
+            this.onAuthState?.(message);
+          } catch (err) {
+            this.logger?.error({ err }, 'failed to apply auth state');
+          }
+          writeJson(socket, { type: 'auth-state-ack', revision: message.revision });
           return;
         }
 

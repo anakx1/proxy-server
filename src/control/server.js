@@ -1,29 +1,60 @@
 'use strict';
 
 const http = require('node:http');
+const path = require('node:path');
 const express = require('express');
 const helmet = require('helmet');
 
-const { VERSION, DASHBOARD_DIR } = require('../shared/constants');
+const { VERSION, PHASE, DASHBOARD_DIR } = require('../shared/constants');
+const { AppError } = require('../shared/errors');
+const { createAuthRouter } = require('./routes/auth');
+const { createUsersRouter } = require('./routes/users');
+const { clientIp, requireAdmin, sameOrigin, sessionTokenFrom } = require('./middleware');
+const { LoginThrottle } = require('../auth/throttle');
+const { findSession } = require('../auth/sessions');
+const { countAdmins } = require('../auth/setup');
+const { countEnabledUsers } = require('../db/repositories/users');
+const { listAudit } = require('../db/repositories/audit');
 
 /**
- * Control-plane HTTP server. Phase 1 exposes only health/status and a
- * placeholder dashboard; admin authentication and management APIs arrive in
- * later phases. It binds to loopback by default (enforced by config).
+ * Control-plane HTTP server. The dashboard and management API are admin-only;
+ * /healthz and the setup/login endpoints are public but loopback-bound by
+ * configuration.
  */
-function createControlServer({ config, logger, db, ipc, staticDir = DASHBOARD_DIR }) {
+function createControlServer({
+  config,
+  logger,
+  db,
+  ipc,
+  csrfSecret,
+  throttle = new LoginThrottle(),
+  staticDir = DASHBOARD_DIR,
+}) {
   const app = express();
   const startedAt = Date.now();
 
   app.disable('x-powered-by');
-  app.use(helmet());
+  // The dashboard is served over plain HTTP on loopback for now; upgrading
+  // requests to HTTPS would break its assets.
+  app.use(helmet({ contentSecurityPolicy: { directives: { 'upgrade-insecure-requests': null } } }));
   app.use(express.json({ limit: '64kb' }));
+  app.use(sameOrigin);
+  app.use('/api', (req, res, next) => {
+    res.set('Cache-Control', 'no-store');
+    next();
+  });
+  app.locals.csrfSecret = csrfSecret;
+
+  const adminOnly = requireAdmin(db, { csrfSecret });
 
   app.get('/healthz', (req, res) => {
     res.json({ status: 'ok', uptimeSec: Math.round((Date.now() - startedAt) / 1000) });
   });
 
-  app.get('/api/status', (req, res) => {
+  // Public auth endpoints (setup status, setup, login) plus session/logout.
+  app.use('/api', createAuthRouter({ db, logger, throttle, csrfSecret }));
+
+  app.get('/api/status', adminOnly, (req, res) => {
     let dbOk = false;
     try {
       db.prepare('SELECT 1 AS ok').get();
@@ -38,10 +69,16 @@ function createControlServer({ config, logger, db, ipc, staticDir = DASHBOARD_DI
     res.json({
       name: config.instanceName,
       version: VERSION,
-      phase: 1,
+      phase: PHASE,
       uptimeSec: Math.round((Date.now() - startedAt) / 1000),
       time: new Date().toISOString(),
+      admin: { username: req.admin.username },
       db: { ok: dbOk },
+      auth: {
+        admins: countAdmins(db),
+        users: countEnabledUsers(db),
+        setupRequired: countAdmins(db) === 0,
+      },
       proxy: {
         connected: proxy.connected,
         fresh: proxy.fresh,
@@ -55,7 +92,43 @@ function createControlServer({ config, logger, db, ipc, staticDir = DASHBOARD_DI
     });
   });
 
-  app.use(express.static(staticDir, { index: 'index.html', maxAge: '1h' }));
+  app.get('/api/audit', adminOnly, (req, res) => {
+    res.json({ entries: listAudit(db, { limit: req.query.limit }) });
+  });
+
+  // Everything else under /api requires an admin session.
+  app.use('/api', adminOnly, createUsersRouter({ db, ipc }));
+
+  // --- Dashboard pages (cookie-gated) --------------------------------------
+  app.get('/', (req, res) => {
+    if (countAdmins(db) === 0) {
+      res.redirect('/setup');
+      return;
+    }
+    if (!findSession(db, sessionTokenFrom(req))) {
+      res.redirect('/login');
+      return;
+    }
+    res.sendFile(path.join(staticDir, 'index.html'));
+  });
+
+  app.get('/login', (req, res) => {
+    if (countAdmins(db) > 0 && findSession(db, sessionTokenFrom(req))) {
+      res.redirect('/');
+      return;
+    }
+    res.sendFile(path.join(staticDir, 'login.html'));
+  });
+
+  app.get('/setup', (req, res) => {
+    if (countAdmins(db) > 0) {
+      res.redirect('/login');
+      return;
+    }
+    res.sendFile(path.join(staticDir, 'setup.html'));
+  });
+
+  app.use(express.static(staticDir, { index: false, maxAge: '1h' }));
 
   app.use((req, res) => {
     if (req.path.startsWith('/api/')) {
@@ -65,13 +138,27 @@ function createControlServer({ config, logger, db, ipc, staticDir = DASHBOARD_DI
     res.status(404).type('text/plain').send('Not found');
   });
 
+  // eslint-disable-next-line no-unused-vars
   app.use((err, req, res, next) => {
-    logger?.error({ err, path: req.path }, 'control request failed');
     if (res.headersSent) {
       next(err);
       return;
     }
-    res.status(500).json({ error: 'internal_error' });
+
+    const status = err instanceof AppError ? err.statusCode : 500;
+    if (status >= 500) logger?.error({ err, path: req.path, ip: clientIp(req) }, 'control request failed');
+
+    if (req.path.startsWith('/api/')) {
+      const body = {
+        error: err instanceof AppError ? err.code : 'E_INTERNAL',
+        message: status >= 500 ? 'internal server error' : err.message,
+      };
+      if (err.details?.retryAfterMs) body.retryAfterMs = err.details.retryAfterMs;
+      res.status(status).json(body);
+      return;
+    }
+
+    res.status(status).type('text/plain').send(status === 401 ? 'Unauthorized' : 'Error');
   });
 
   const server = http.createServer(app);
@@ -97,8 +184,12 @@ function createControlServer({ config, logger, db, ipc, staticDir = DASHBOARD_DI
 
   async function stop() {
     if (!server.listening) return;
+    server.closeIdleConnections?.();
     await new Promise((resolve) => {
-      const timer = setTimeout(resolve, 2_000);
+      const timer = setTimeout(() => {
+        server.closeAllConnections?.();
+        resolve();
+      }, 2_000);
       if (typeof timer.unref === 'function') timer.unref();
       server.close(() => {
         clearTimeout(timer);

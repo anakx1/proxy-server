@@ -5,6 +5,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
+# Logs can contain the one-time setup token and user names.
+umask 077
+
 mkdir -p data run
 chmod 700 data run
 

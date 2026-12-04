@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Sign in · Personal Proxy Platform</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body class="centered">
+    <main class="auth-card">
+      <p class="eyebrow">Personal Proxy Platform</p>
+      <h1>Sign in</h1>
+      <p class="lede">Administrator access only.</p>
+
+      <form id="login-form" class="stack">
+        <label>
+          Username
+          <input name="username" autocomplete="username" required autofocus />
+        </label>
+        <label>
+          Password
+          <input name="password" type="password" autocomplete="current-password" required />
+        </label>
+        <button class="btn" type="submit">Sign in</button>
+      </form>
+
+      <p id="login-error" class="error" hidden></p>
+      <p class="hint">Sessions are bound to this browser and expire after 12 hours.</p>
+    </main>
+    <script src="/login.js" defer></script>
+  </body>
+</html>

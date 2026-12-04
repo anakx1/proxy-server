@@ -184,8 +184,9 @@ function validateConfig(input = {}) {
     }
     if (!config.proxy.http.legacyAuth && !config.security.allowOpenProxy) {
       fail(
-        'refusing to expose the proxy on the LAN without authentication. ' +
-          'Set PROXY_AUTH=user:pass (or ALLOW_OPEN_PROXY=true if you really mean it).'
+        'refusing to expose the proxy on the LAN without a legacy auth gate. ' +
+          'The platform proxy always requires per-user tokens, but LAN exposure is deferred ' +
+          'until Phase 3; set PROXY_AUTH=user:pass (or ALLOW_OPEN_PROXY=true if you really mean it).'
       );
     }
   }
@@ -195,7 +196,7 @@ function validateConfig(input = {}) {
   }
 
   if (!isLoopbackHost(config.control.bindHost)) {
-    fail('the dashboard has no authentication yet; bind control.bindHost to loopback until Phase 2.');
+    fail('remote dashboard access is not supported yet; bind control.bindHost to loopback until the TLS phase.');
   }
 
   return deepFreeze(config);

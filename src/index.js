@@ -13,7 +13,7 @@
 
 const path = require('node:path');
 
-const { ROOT, VERSION, MIGRATIONS_DIR, FILES } = require('./shared/constants');
+const { ROOT, VERSION, PHASE, MIGRATIONS_DIR, FILES } = require('./shared/constants');
 const { loadConfig } = require('./config/loader');
 const { createLogger } = require('./logging/logger');
 const { openDatabase, closeDatabase, migrate } = require('./db/connection');
@@ -22,6 +22,13 @@ const { ConnectionRegistry } = require('./proxy/registry');
 const { createHttpProxyServer } = require('./proxy/http-legacy');
 const { ControlIpcServer, ProxyIpcClient } = require('./control/ipc');
 const { createControlServer } = require('./control/server');
+const { ProxyAuthState } = require('./auth/proxy-auth');
+const { buildAuthState } = require('./auth/state');
+const { getCsrfSecret } = require('./auth/csrf');
+const { ensureSetupToken, countAdmins } = require('./auth/setup');
+const { purgeExpiredSessions } = require('./auth/sessions');
+const { LoginThrottle } = require('./auth/throttle');
+const { countEnabledUsers } = require('./db/repositories/users');
 
 function installShutdown(handler) {
   let stopping = false;
@@ -44,15 +51,21 @@ async function runProxyd() {
   const config = loadConfig();
   const logger = createLogger(config);
 
-  logger.info({ version: VERSION, phase: 1, pid: process.pid }, 'starting proxyd');
+  logger.info({ version: VERSION, phase: PHASE, pid: process.pid }, 'starting proxyd');
 
   const registry = new ConnectionRegistry();
-  const proxy = createHttpProxyServer({ config, logger, registry });
+  const auth = new ProxyAuthState({ logger });
+  const proxy = createHttpProxyServer({ config, logger, registry, authenticator: auth });
   const address = await proxy.start();
   logger.info(
-    { host: address.address, port: address.port, auth: Boolean(config.proxy.http.legacyAuth) },
+    { host: address.address, port: address.port, auth: 'per-user tokens' },
     'http proxy listening'
   );
+  logger.info('waiting for auth state from controld; requests are denied until users are loaded');
+
+  if (config.proxy.http.legacyAuth) {
+    logger.warn('PROXY_AUTH is ignored by proxyd; it only applies to the legacy server.js entrypoint');
+  }
 
   if (config.proxy.socks5.enabled) {
     logger.warn('SOCKS5 is configured but its engine arrives in Phase 4; no SOCKS5 listener started');
@@ -70,9 +83,16 @@ async function runProxyd() {
         uptimeSec: Math.round(process.uptime()),
       },
     }),
+    onAuthState: (state) => {
+      const applied = auth.apply(state);
+      logger.info(
+        { revision: state.revision, users: auth.userCount, applied },
+        'proxy auth state updated'
+      );
+    },
     onCommand: async (message) => {
       if (message.cmd === 'reload') {
-        return { reloaded: false, reason: 'runtime config reload arrives in Phase 2' };
+        return { reloaded: false, reason: 'runtime config reload is not implemented yet' };
       }
       throw new Error(`unsupported command: ${message.cmd}`);
     },
@@ -99,11 +119,12 @@ async function runControld() {
   const config = loadConfig();
   const logger = createLogger(config);
 
-  logger.info({ version: VERSION, phase: 1, pid: process.pid }, 'starting controld');
+  logger.info({ version: VERSION, phase: PHASE, pid: process.pid }, 'starting controld');
 
   const db = openDatabase(config.database.path, { logger });
   let ipc;
   let control;
+  let maintenance;
 
   try {
     const result = migrate(db, { migrationsDir: MIGRATIONS_DIR, logger });
@@ -113,16 +134,46 @@ async function runControld() {
       'database ready'
     );
 
+    const csrfSecret = getCsrfSecret(db);
+    const throttle = new LoginThrottle();
+    const setup = ensureSetupToken(db);
+
     ipc = new ControlIpcServer({
       socketPath: FILES.controlSocket,
       tokenPath: FILES.controlToken,
       logger,
+      getAuthState: () => buildAuthState(db),
     });
     await ipc.start();
 
-    control = createControlServer({ config, logger, db, ipc });
+    control = createControlServer({ config, logger, db, ipc, csrfSecret, throttle });
     const address = await control.start();
     logger.info({ host: address.address, port: address.port }, 'control plane listening');
+
+    if (setup) {
+      const displayHost = address.address === '0.0.0.0' ? '127.0.0.1' : address.address;
+      const hostForUrl = displayHost.includes(':') ? `[${displayHost}]` : displayHost;
+      const expires = new Date(setup.expiresAt).toISOString();
+      logger.warn({ expiresAt: expires }, 'no admin account exists: first-run setup required');
+      console.log(
+        `\n  First-run setup required.\n` +
+          `  Open:  http://${hostForUrl}:${address.port}/setup\n` +
+          `  Token: ${setup.token}\n` +
+          `  Expires: ${expires}\n`
+      );
+    } else {
+      logger.info({ admins: countAdmins(db), users: countEnabledUsers(db) }, 'auth ready');
+    }
+
+    maintenance = setInterval(() => {
+      try {
+        purgeExpiredSessions(db);
+        throttle.prune();
+      } catch (err) {
+        logger.warn({ err }, 'maintenance task failed');
+      }
+    }, 15 * 60 * 1000);
+    if (typeof maintenance.unref === 'function') maintenance.unref();
   } catch (err) {
     logger.fatal({ err }, 'controld failed to start');
     try {
@@ -140,6 +191,7 @@ async function runControld() {
 
   installShutdown(async (signal) => {
     logger.info({ signal }, 'stopping controld');
+    if (maintenance) clearInterval(maintenance);
     if (control) await control.stop();
     if (ipc) await ipc.stop();
     closeDatabase(db);
@@ -165,11 +217,41 @@ async function runStatus() {
   if (host === '0.0.0.0') host = '127.0.0.1';
   if (host === '::') host = '::1';
   const hostForUrl = host.includes(':') ? `[${host}]` : host;
-  const url = `http://${hostForUrl}:${config.control.port}/api/status`;
+  const url = `http://${hostForUrl}:${config.control.port}/healthz`;
 
-  const response = await fetch(url, { signal: AbortSignal.timeout(3000) });
-  if (!response.ok) throw new Error(`control plane returned HTTP ${response.status}`);
-  console.log(JSON.stringify(await response.json(), null, 2));
+  const health = await fetch(url, { signal: AbortSignal.timeout(3000) }).then((res) => res.json());
+
+  // The management API requires a session, so the CLI reads local counts
+  // directly from the database and reports liveness separately.
+  let database;
+  try {
+    const db = openDatabase(config.database.path);
+    try {
+      const admins = countAdmins(db);
+      database = {
+        path: config.database.path,
+        admins,
+        enabledUsers: countEnabledUsers(db),
+        setupRequired: admins === 0,
+      };
+    } finally {
+      closeDatabase(db);
+    }
+  } catch (err) {
+    database = { path: config.database.path, initialized: false, error: err.message };
+  }
+
+  console.log(
+    JSON.stringify(
+      {
+        health,
+        database,
+        note: 'live proxy connections are available in the dashboard after login',
+      },
+      null,
+      2
+    )
+  );
 }
 
 function runSupervisor() {

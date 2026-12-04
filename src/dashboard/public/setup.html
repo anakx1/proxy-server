@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>First-run setup · Personal Proxy Platform</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body class="centered">
+    <main class="auth-card">
+      <p class="eyebrow">First-run setup</p>
+      <h1>Create the administrator</h1>
+      <p class="lede">
+        Enter the setup token printed in the Termux console when the control plane started.
+      </p>
+
+      <form id="setup-form" class="stack">
+        <label>
+          Setup token
+          <input name="token" autocomplete="off" required placeholder="ppp_…" />
+        </label>
+        <label>
+          Admin username
+          <input name="username" autocomplete="username" required minlength="3" maxlength="32" />
+        </label>
+        <label>
+          Password
+          <input name="password" type="password" autocomplete="new-password" required minlength="10" maxlength="200" />
+        </label>
+        <label>
+          Confirm password
+          <input name="confirm" type="password" autocomplete="new-password" required minlength="10" maxlength="200" />
+        </label>
+        <button class="btn" type="submit">Create admin</button>
+      </form>
+
+      <p id="setup-error" class="error" hidden></p>
+      <p class="hint">The token expires after 30 minutes and is invalidated once used.</p>
+    </main>
+    <script src="/setup.js" defer></script>
+  </body>
+</html>
