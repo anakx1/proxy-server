@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Personal Proxy Platform</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header>
+        <p class="eyebrow">Phase 1 · Foundation</p>
+        <h1>Personal Proxy Platform</h1>
+        <p class="lede">
+          Control plane is running. The dashboard, users and analytics arrive in the next phases.
+        </p>
+      </header>
+
+      <section class="cards" aria-label="Runtime status">
+        <article class="card">
+          <h2>Control plane</h2>
+          <p class="value" id="control-status">checking…</p>
+          <p class="hint" id="control-version"></p>
+        </article>
+        <article class="card">
+          <h2>Proxy engine</h2>
+          <p class="value" id="proxy-status">checking…</p>
+          <p class="hint" id="proxy-pid"></p>
+        </article>
+        <article class="card">
+          <h2>Live connections</h2>
+          <p class="value" id="proxy-connections">–</p>
+          <p class="hint" id="proxy-protocols"></p>
+        </article>
+        <article class="card">
+          <h2>Database</h2>
+          <p class="value" id="db-status">checking…</p>
+          <p class="hint">SQLite · WAL</p>
+        </article>
+      </section>
+
+      <section class="panel">
+        <h2>Endpoints</h2>
+        <ul class="endpoints">
+          <li><code>GET /healthz</code> liveness probe</li>
+          <li><code>GET /api/status</code> control + proxy status</li>
+          <li><code>127.0.0.1:8080</code> HTTP/HTTPS proxy</li>
+        </ul>
+      </section>
+
+      <footer>
+        <span id="last-updated">–</span>
+        <span>loopback only · no admin auth yet</span>
+      </footer>
+    </main>
+    <script src="/app.js" defer></script>
+  </body>
+</html>

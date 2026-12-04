@@ -1,0 +1,124 @@
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+const { ROOT, CONFIG_DIR, DATA_DIR, RUN_DIR } = require('../shared/constants');
+const { ConfigError } = require('../shared/errors');
+const { validateConfig, deepMerge, deepFreeze } = require('../shared/config-schema');
+
+const DEFAULT_CONFIG_FILE = path.join(CONFIG_DIR, 'default.json');
+
+function readJsonFile(file) {
+  let raw;
+  try {
+    raw = fs.readFileSync(file, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') return {};
+    throw new ConfigError(`cannot read config file ${file}: ${err.message}`, { cause: err });
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    throw new ConfigError(`invalid JSON in ${file}: ${err.message}`, { cause: err });
+  }
+}
+
+function envBool(env, name) {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return undefined;
+  if (/^(1|true|yes|on)$/i.test(raw)) return true;
+  if (/^(0|false|no|off)$/i.test(raw)) return false;
+  throw new ConfigError(`${name} must be a boolean (true/false)`);
+}
+
+function envInt(env, name) {
+  const raw = env[name];
+  if (raw === undefined || raw === '') return undefined;
+  if (!/^\d+$/.test(raw.trim())) throw new ConfigError(`${name} must be a non-negative integer`);
+  return Number(raw);
+}
+
+function setPath(target, keys, value) {
+  if (value === undefined) return;
+  let node = target;
+  for (let i = 0; i < keys.length - 1; i += 1) {
+    node[keys[i]] = node[keys[i]] || {};
+    node = node[keys[i]];
+  }
+  node[keys[keys.length - 1]] = value;
+}
+
+/** Build a config override object from environment variables. */
+function overridesFromEnv(env) {
+  const overrides = {};
+
+  setPath(overrides, ['instanceName'], env.INSTANCE_NAME || undefined);
+
+  // Legacy variables keep `node server.js` working unchanged.
+  setPath(overrides, ['proxy', 'http', 'port'], envInt(env, 'PORT'));
+  setPath(overrides, ['proxy', 'http', 'bindHost'], env.HOST || undefined);
+  setPath(overrides, ['proxy', 'http', 'legacyAuth'], env.PROXY_AUTH);
+
+  setPath(overrides, ['proxy', 'http', 'enabled'], envBool(env, 'PROXY_HTTP_ENABLED'));
+  setPath(overrides, ['proxy', 'http', 'port'], envInt(env, 'PROXY_HTTP_PORT'));
+  setPath(overrides, ['proxy', 'http', 'bindHost'], env.PROXY_HTTP_HOST || undefined);
+  setPath(overrides, ['proxy', 'http', 'idleTimeoutMs'], envInt(env, 'PROXY_HTTP_IDLE_TIMEOUT_MS'));
+  setPath(overrides, ['proxy', 'http', 'connectTimeoutMs'], envInt(env, 'PROXY_HTTP_CONNECT_TIMEOUT_MS'));
+
+  setPath(overrides, ['proxy', 'socks5', 'enabled'], envBool(env, 'SOCKS5_ENABLED'));
+  setPath(overrides, ['proxy', 'socks5', 'port'], envInt(env, 'SOCKS5_PORT'));
+  setPath(overrides, ['proxy', 'socks5', 'bindHost'], env.SOCKS5_HOST || undefined);
+
+  setPath(overrides, ['control', 'port'], envInt(env, 'CONTROL_PORT'));
+  setPath(overrides, ['control', 'bindHost'], env.CONTROL_HOST || undefined);
+
+  setPath(overrides, ['database', 'path'], env.DB_PATH || undefined);
+
+  setPath(overrides, ['logging', 'level'], env.LOG_LEVEL || undefined);
+  setPath(overrides, ['logging', 'file'], env.LOG_FILE);
+
+  setPath(overrides, ['security', 'allowLan'], envBool(env, 'ALLOW_LAN'));
+  setPath(overrides, ['security', 'allowOpenProxy'], envBool(env, 'ALLOW_OPEN_PROXY'));
+
+  return overrides;
+}
+
+function resolvePath(value) {
+  return path.isAbsolute(value) ? value : path.resolve(ROOT, value);
+}
+
+function ensureDir(dir, mode = 0o700) {
+  fs.mkdirSync(dir, { recursive: true, mode });
+}
+
+/**
+ * Load configuration with this precedence:
+ *   built-in defaults  <  config/default.json  <  environment variables
+ * Relative paths are resolved against the project root.
+ */
+function loadConfig({ env = process.env, ensureDirs = true } = {}) {
+  const fileConfig = readJsonFile(DEFAULT_CONFIG_FILE);
+  const merged = deepMerge(fileConfig, overridesFromEnv(env));
+  const config = validateConfig(merged);
+
+  const resolved = {
+    ...config,
+    database: { ...config.database, path: resolvePath(config.database.path) },
+    logging: {
+      ...config.logging,
+      file: config.logging.file ? resolvePath(config.logging.file) : '',
+    },
+  };
+
+  if (ensureDirs) {
+    ensureDir(DATA_DIR);
+    ensureDir(RUN_DIR);
+    ensureDir(path.dirname(resolved.database.path));
+    if (resolved.logging.file) ensureDir(path.dirname(resolved.logging.file));
+  }
+
+  return deepFreeze(resolved);
+}
+
+module.exports = { loadConfig, overridesFromEnv, readJsonFile };

@@ -1,0 +1,33 @@
+{
+  "instanceName": "personal-proxy",
+  "proxy": {
+    "http": {
+      "enabled": true,
+      "bindHost": "127.0.0.1",
+      "port": 8080,
+      "legacyAuth": "",
+      "idleTimeoutMs": 30000,
+      "connectTimeoutMs": 10000
+    },
+    "socks5": {
+      "enabled": false,
+      "bindHost": "127.0.0.1",
+      "port": 1080
+    }
+  },
+  "control": {
+    "bindHost": "127.0.0.1",
+    "port": 8081
+  },
+  "database": {
+    "path": "data/proxy.db"
+  },
+  "logging": {
+    "level": "info",
+    "file": ""
+  },
+  "security": {
+    "allowLan": false,
+    "allowOpenProxy": false
+  }
+}
