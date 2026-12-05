@@ -13,6 +13,9 @@ test('loads defaults from config/default.json', () => {
   assert.equal(config.proxy.http.bindHost, '127.0.0.1');
   assert.equal(config.control.port, 8081);
   assert.equal(config.proxy.socks5.enabled, false);
+  assert.equal(config.proxy.socks5.handshakeTimeoutMs, 10_000);
+  assert.equal(config.proxy.socks5.idleTimeoutMs, 30_000);
+  assert.equal(config.proxy.socks5.connectTimeoutMs, 10_000);
   assert.equal(config.logging.level, 'info');
   assert.ok(Object.isFrozen(config));
 });
@@ -88,6 +91,62 @@ test('dashboard must stay on loopback until remote access is hardened', () => {
   assert.throws(
     () => validateConfig({ control: { bindHost: '0.0.0.0' } }),
     /bind control.bindHost to loopback/
+  );
+});
+
+test('environment variables configure the SOCKS5 engine', () => {
+  const config = loadConfig({
+    env: {
+      SOCKS5_ENABLED: 'true',
+      SOCKS5_HOST: '127.0.0.1',
+      SOCKS5_PORT: '1081',
+      SOCKS5_IDLE_TIMEOUT_MS: '45000',
+      SOCKS5_CONNECT_TIMEOUT_MS: '8000',
+      SOCKS5_HANDSHAKE_TIMEOUT_MS: '6000',
+    },
+    ensureDirs: false,
+  });
+
+  assert.equal(config.proxy.socks5.enabled, true);
+  assert.equal(config.proxy.socks5.port, 1081);
+  assert.equal(config.proxy.socks5.idleTimeoutMs, 45_000);
+  assert.equal(config.proxy.socks5.connectTimeoutMs, 8_000);
+  assert.equal(config.proxy.socks5.handshakeTimeoutMs, 6_000);
+  assert.equal(config.proxy.http.enabled, true);
+});
+
+test('SOCKS5 LAN binding requires allowLan and the platform proxyd', () => {
+  assert.throws(
+    () => validateConfig({ proxy: { socks5: { enabled: true, bindHost: '0.0.0.0' } } }),
+    /security.allowLan is false/
+  );
+  assert.throws(
+    () =>
+      validateConfig({
+        proxy: { socks5: { enabled: true, bindHost: '0.0.0.0' } },
+        security: { allowLan: true },
+      }),
+    /only available in the platform proxyd/
+  );
+
+  const config = validateConfig(
+    {
+      proxy: { socks5: { enabled: true, bindHost: '0.0.0.0' } },
+      security: { allowLan: true },
+    },
+    { platform: true }
+  );
+  assert.equal(config.proxy.socks5.bindHost, '0.0.0.0');
+});
+
+test('rejects invalid SOCKS5 timeout values', () => {
+  assert.throws(
+    () => validateConfig({ proxy: { socks5: { handshakeTimeoutMs: 10 } } }),
+    /proxy\.socks5\.handshakeTimeoutMs/
+  );
+  assert.throws(
+    () => validateConfig({ proxy: { socks5: { idleTimeoutMs: 0 } } }),
+    /proxy\.socks5\.idleTimeoutMs/
   );
 });
 

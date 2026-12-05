@@ -60,6 +60,20 @@ test('rejects missing, malformed, unknown and wrong credentials', () => {
   assert.equal(state.authorize(request(basic('alice', 'wrong'))).ok, false);
 });
 
+test('exposes credential verification for SOCKS5 without changing HTTP auth', () => {
+  const token = generateProxyToken();
+  const state = new ProxyAuthState();
+  state.apply({
+    revision: 1,
+    required: true,
+    users: [{ id: 1, username: 'alice', tokenHash: hashToken(token), enabled: true }],
+  });
+
+  assert.equal(state.verify('ALICE', token).ok, true);
+  assert.equal(state.verify('alice', 'wrong').ok, false);
+  assert.equal(state.verify('bob', token).ok, false);
+});
+
 test('ignores stale revisions and malformed snapshots', () => {
   const token = generateProxyToken();
   const state = new ProxyAuthState();

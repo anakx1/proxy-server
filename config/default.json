@@ -12,7 +12,10 @@
     "socks5": {
       "enabled": false,
       "bindHost": "127.0.0.1",
-      "port": 1080
+      "port": 1080,
+      "idleTimeoutMs": 30000,
+      "connectTimeoutMs": 10000,
+      "handshakeTimeoutMs": 10000
     }
   },
   "control": {

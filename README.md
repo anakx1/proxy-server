@@ -2,11 +2,12 @@
 
 A self-hosted proxy platform for Termux/Android (and any Node.js host), built in
 phases. Phase 0 was inspection and planning; **Phases 1 (foundation), 2
-(identity) and 3 (destination policy) are complete**.
+(identity), 3 (destination policy) and 4 (SOCKS5) are complete**.
 
 The proxy runs inside a two-process architecture with a control plane, SQLite
 persistence, IPC, structured logging, per-user proxy tokens, admin sessions,
-destination validation/SSRF protection, connection limits and temporary bans.
+HTTP/HTTPS and SOCKS5 engines, destination validation/SSRF protection,
+connection limits and temporary bans.
 
 ## Status
 
@@ -15,23 +16,24 @@ destination validation/SSRF protection, connection limits and temporary bans.
 | 0 | Inspection, threat model, architecture plan | ✅ done |
 | 1 | Foundation: config, DB/migrations, logging, process split, IPC, tests | ✅ done |
 | 2 | Users, per-user auth, admin sessions, management UI | ✅ done |
-| 3 | Destination policy: SSRF/private-IP/port rules, limits, bans | ✅ **done** |
-| 4 | SOCKS5 engine | next |
-| 5 | Live monitoring and bandwidth | planned |
+| 3 | Destination policy: SSRF/private-IP/port rules, limits, bans | ✅ done |
+| 4 | SOCKS5 engine with shared auth, policy and limits | ✅ **done** |
+| 5 | Live monitoring and bandwidth | next |
 | 6 | Dashboard UI | planned |
 | 7 | History, analytics, retention, backups | planned |
 | 8 | Security hardening, audit UI, dashboard TLS | planned |
 | 9 | Termux deployment (boot, wake lock, supervisor) | planned |
 
-Not implemented yet: SOCKS5, analytics/history, dashboard TLS, and Termux boot
-integration. Do not assume otherwise.
+Not implemented yet: analytics/history, dashboard TLS, and Termux boot
+integration. SOCKS5 supports TCP CONNECT only; BIND and UDP ASSOCIATE are not
+implemented. Do not assume otherwise.
 
 ## Architecture
 
 ```
 supervisor
 ├─ controld   dashboard + API + SQLite (owns the database)
-└─ proxyd     HTTP/HTTPS proxy engine (no database access)
+└─ proxyd     HTTP/HTTPS + SOCKS5 engines (no database access)
 
 controld ◄── unix socket (run/control.sock) ──► proxyd
               token auth · 1 s snapshots · auth-state push · commands
@@ -59,7 +61,7 @@ flow and module responsibilities.
 ```bash
 cd ~/proxy-server
 npm install
-npm test          # 78 unit + integration tests
+npm test          # 91 unit + integration tests
 ```
 
 ## Run
@@ -72,7 +74,8 @@ node server.js
 ```
 
 `server.js` is now a thin wrapper around `src/proxy/http-legacy.js`. `PORT`,
-`HOST` and `PROXY_AUTH` behave as before.
+`HOST` and `PROXY_AUTH` behave as before. This entrypoint serves the legacy HTTP
+proxy only; use the full platform for SOCKS5.
 
 ### Full platform
 
@@ -93,7 +96,7 @@ scripts/stop.sh
 |---|---|
 | HTTP/HTTPS proxy | `127.0.0.1:8080` |
 | Dashboard / API | `127.0.0.1:8081` |
-| SOCKS5 | disabled (Phase 4) |
+| SOCKS5 | `127.0.0.1:1080` (disabled by default) |
 
 ### First run
 
@@ -117,16 +120,25 @@ token is shown exactly once; give it to the device that will use the proxy.
 
 ### Use the proxy
 
-Proxy users authenticate with HTTP Basic using their username and the generated
-token as the password:
+Proxy users authenticate with their username and the generated token as the
+password. HTTP/HTTPS uses Basic auth:
 
 ```bash
 curl -x http://phone:ppp_your_token_here@127.0.0.1:8080 https://example.com/
 ```
 
-In a client, set the proxy to `127.0.0.1:8080` and use the same username/token.
+SOCKS5 is disabled by default. Enable it on the platform, then use the same
+username/token (RFC 1929 username/password auth):
+
+```bash
+SOCKS5_ENABLED=true npm run start:platform
+curl --proxy socks5h://phone:ppp_your_token_here@127.0.0.1:1080 https://example.com/
+```
+
+The SOCKS5 engine only implements TCP CONNECT. It deliberately does not offer
+the no-auth method, so clients that cannot send a username/password are rejected.
 Only the SHA-256 hash of each token is stored; the plaintext cannot be recovered.
-Rotating a token invalidates the old one immediately.
+Rotating or disabling a token invalidates it on both protocols immediately.
 
 By default the proxy only reaches public destinations. Private LAN ranges,
 loopback, link-local and cloud metadata addresses are rejected. To reach a LAN
@@ -143,9 +155,16 @@ Unknown keys are rejected so typos fail loudly.
 |---|---|---|
 | `PORT` / `PROXY_HTTP_PORT` | `8080` | HTTP proxy port |
 | `HOST` / `PROXY_HTTP_HOST` | `127.0.0.1` | HTTP proxy bind address |
+| `PROXY_HTTP_ENABLED` | `true` | Enable the HTTP/HTTPS engine |
 | `PROXY_AUTH` | *(empty)* | Legacy only: shared Basic credential for `node server.js`; ignored by the platform proxy |
-| `PROXY_HTTP_IDLE_TIMEOUT_MS` | `30000` | Tunnel/upstream inactivity timeout |
-| `PROXY_HTTP_CONNECT_TIMEOUT_MS` | `10000` | Upstream connect timeout |
+| `PROXY_HTTP_IDLE_TIMEOUT_MS` | `30000` | HTTP tunnel/upstream inactivity timeout |
+| `PROXY_HTTP_CONNECT_TIMEOUT_MS` | `10000` | HTTP upstream connect timeout |
+| `SOCKS5_ENABLED` | `false` | Enable the SOCKS5 TCP CONNECT engine |
+| `SOCKS5_HOST` | `127.0.0.1` | SOCKS5 bind address |
+| `SOCKS5_PORT` | `1080` | SOCKS5 port |
+| `SOCKS5_IDLE_TIMEOUT_MS` | `30000` | Established SOCKS5 tunnel inactivity timeout |
+| `SOCKS5_CONNECT_TIMEOUT_MS` | `10000` | SOCKS5 upstream connect timeout |
+| `SOCKS5_HANDSHAKE_TIMEOUT_MS` | `10000` | SOCKS5 handshake/request inactivity timeout |
 | `CONTROL_PORT` | `8081` | Dashboard/API port |
 | `CONTROL_HOST` | `127.0.0.1` | Dashboard bind address (loopback only for now) |
 | `DB_PATH` | `data/proxy.db` | SQLite file |
@@ -182,13 +201,16 @@ The process **refuses to start** when:
   `ALLOW_LAN=true` because it always requires per-user tokens;
 - the dashboard binds anything other than loopback (remote dashboard access and
   TLS are Phase 8);
-- SOCKS5 is enabled on a non-loopback address (no SOCKS5 auth yet).
+- SOCKS5 binds a non-loopback address without `ALLOW_LAN=true`, or outside the
+  platform `proxyd`. The SOCKS5 engine always requires per-user username/password
+  tokens; there is no legacy shared-auth or no-auth SOCKS5 mode.
 
 This is deliberate: an accidentally open proxy is worse than a failed start.
 
 ## Destination policy and limits
 
-Every authenticated request is checked before the proxy connects:
+Every authenticated HTTP request and SOCKS5 CONNECT is checked before the proxy
+connects:
 
 1. **Limiter** — temporary ban, per-IP/user request rate, global/per-user/per-IP
    concurrency. Rejections use `429` (rate), `503` (capacity) or `403` (ban).
@@ -203,14 +225,17 @@ Every authenticated request is checked before the proxy connects:
    `fd00:ec2::254`, …) remain denied even when private/link-local access is
    enabled. Optional CIDR allow/block lists are applied too.
 5. **Pinned connect** — HTTP requests use a custom `lookup` that returns only the
-   validated address; CONNECT tries only validated addresses. The hostname is
-   never re-resolved between validation and connection.
+   validated address; HTTP CONNECT and SOCKS5 CONNECT try only validated
+   addresses. The hostname is never re-resolved between validation and
+   connection.
 
 Repeated policy or rate-limit violations temporarily ban the client IP and proxy
 user in memory (`BAN_AFTER_VIOLATIONS` within `BAN_WINDOW_MS`, for
 `BAN_DURATION_MS`). Bans reset on `proxyd` restart; durable history/audit is
 planned for later phases. Limits and rejection counters are visible in
-`GET /api/status` and on the dashboard.
+`GET /api/status` and on the dashboard. SOCKS5 maps policy denials to reply code
+`0x02` (connection not allowed), DNS failures to `0x04` (host unreachable), rate
+limits/bans to `0x02`, and capacity failures to `0x01` (general failure).
 
 For a home LAN, a minimal opt-in is:
 
@@ -232,11 +257,11 @@ ALLOW_PRIVATE_DESTINATIONS=true POLICY_ALLOWED_HOSTS=nas.home \
 Two separate credential systems:
 
 - **Proxy users** authenticate to `proxyd` with `username:token` over HTTP Basic
-  (and later SOCKS5). Tokens are generated (`ppp_…`), shown once, and stored only
-  as SHA-256 hashes. `controld` pushes a revisioned snapshot of enabled users to
-  `proxyd` over IPC, so the proxy verifies requests without database access or
-  slow password hashing. Disabling a user or rotating a token takes effect on the
-  next request.
+  or SOCKS5 username/password (RFC 1929). Tokens are generated (`ppp_…`), shown
+  once, and stored only as SHA-256 hashes. `controld` pushes a revisioned snapshot
+  of enabled users to `proxyd` over IPC, so both engines verify requests without
+  database access or slow password hashing. Disabling a user or rotating a token
+  takes effect on the next request.
 - **Administrators** authenticate to the dashboard with a scrypt password. Login
   creates a server-side session (HttpOnly, `SameSite=Strict`, 12 h absolute /
   2 h idle) plus a per-session CSRF token required for mutations. Failed logins
@@ -255,7 +280,7 @@ and remote-access hardening phase.
 | `POST /api/auth/login` | public, throttled | Start an admin session |
 | `GET /api/auth/session` | admin | Current admin + CSRF token |
 | `POST /api/auth/logout` | admin + CSRF | Revoke the session |
-| `GET /api/status` | admin | Version, DB/auth state, proxy connection state, limits/rejections |
+| `GET /api/status` | admin | Version, DB/auth state, proxy connection state, enabled engines, limits/rejections |
 | `GET /api/users` | admin | List proxy users (never token hashes) |
 | `POST /api/users` | admin + CSRF | Create a user; returns the token once |
 | `PATCH /api/users/:id` | admin + CSRF | Enable/disable or change the note |
@@ -281,7 +306,10 @@ and remote-access hardening phase.
 - IPC token auth, auth-state push and proxy snapshots;
 - destination host/port/CIDR policy, private/loopback/link-local/metadata ranges,
   DNS-rebinding rejection and DNS failure handling;
-- per-IP/user rate limits, connection capacity, temporary bans and snapshots.
+- per-IP/user rate limits, connection capacity, temporary bans and snapshots;
+- SOCKS5 handshake/auth/CONNECT tunneling, domain and IPv4 destinations,
+  no-auth rejection, wrong-token/revocation rejection, unsupported commands,
+  policy/port denial, rate-limit sharing and reply encoding.
 
 ## Termux notes
 
@@ -297,7 +325,7 @@ and remote-access hardening phase.
 ```
 server.js                 legacy-compatible entrypoint
 src/index.js              proxyd | controld | supervisor | migrate | status
-src/proxy/                HTTP/CONNECT engine, registry, parser, policy, limits, DNS pinning
+src/proxy/                HTTP/CONNECT + SOCKS5 engines, registry, parser, policy, limits, DNS pinning
 src/auth/                 proxy tokens, scrypt, sessions, CSRF, setup, throttle
 src/control/              Express control plane, API routes, unix-socket IPC
 src/db/                   node:sqlite connection, migrations, backup, repositories
@@ -311,10 +339,10 @@ tests/                    unit + integration tests
 
 ## Roadmap
 
-Phase 3 is complete: destination validation (SSRF/private-IP/port policy),
-DNS-pinned connects, connection/request limits and temporary bans. SOCKS5 follows
-in Phase 4, then monitoring, the full dashboard, analytics, hardening/TLS and
-Termux deployment.
+Phase 4 is complete: SOCKS5 TCP CONNECT now shares per-user tokens, destination
+policy, DNS-pinned connects, limits and bans with the HTTP engine. Phase 5 is
+next: live monitoring and bandwidth, followed by the full dashboard, analytics,
+hardening/TLS and Termux deployment.
 
 ## License
 

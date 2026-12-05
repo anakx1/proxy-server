@@ -87,6 +87,7 @@ function createControlServer({
         connections: snapshot.registry?.count ?? 0,
         byProtocol: snapshot.registry?.byProtocol ?? {},
         totalSeen: snapshot.registry?.totalSeen ?? 0,
+        services: snapshot.services ?? {},
         limits: snapshot.limits ?? null,
         health: snapshot.health ?? null,
       },

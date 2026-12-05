@@ -20,6 +20,7 @@ const { openDatabase, closeDatabase, migrate } = require('./db/connection');
 const { ensureInstanceId } = require('./db/repositories/meta');
 const { ConnectionRegistry } = require('./proxy/registry');
 const { createHttpProxyServer } = require('./proxy/http-legacy');
+const { createSocks5Server } = require('./proxy/socks5');
 const { DestinationPolicy } = require('./proxy/policy');
 const { ProxyLimits } = require('./proxy/limits');
 const { ControlIpcServer, ProxyIpcClient } = require('./control/ipc');
@@ -59,19 +60,66 @@ async function runProxyd() {
   const auth = new ProxyAuthState({ logger });
   const policy = new DestinationPolicy({ policy: config.policy, logger });
   const limits = new ProxyLimits({ config: config.limits, logger });
-  const proxy = createHttpProxyServer({
-    config,
-    logger,
-    registry,
-    authenticator: auth,
-    policy,
-    limits,
-  });
-  const address = await proxy.start();
-  logger.info(
-    { host: address.address, port: address.port, auth: 'per-user tokens' },
-    'http proxy listening'
-  );
+  const engines = [];
+  const services = {
+    http: { enabled: false },
+    socks5: { enabled: false },
+  };
+
+  if (config.proxy.http.enabled) {
+    const proxy = createHttpProxyServer({
+      config,
+      logger,
+      registry,
+      authenticator: auth,
+      policy,
+      limits,
+    });
+    const address = await proxy.start();
+    engines.push(proxy);
+    services.http = {
+      enabled: true,
+      host: address.address,
+      port: address.port,
+      auth: 'per-user tokens',
+    };
+    logger.info(
+      { host: address.address, port: address.port, auth: 'per-user tokens' },
+      'http proxy listening'
+    );
+  } else {
+    logger.info('http proxy disabled by configuration');
+  }
+
+  if (config.proxy.socks5.enabled) {
+    const socks5 = createSocks5Server({
+      config,
+      logger,
+      registry,
+      authenticator: auth,
+      policy,
+      limits,
+    });
+    const address = await socks5.start();
+    engines.push(socks5);
+    services.socks5 = {
+      enabled: true,
+      host: address.address,
+      port: address.port,
+      auth: 'username/password',
+    };
+    logger.info(
+      { host: address.address, port: address.port, auth: 'username/password tokens' },
+      'socks5 proxy listening'
+    );
+  } else {
+    logger.info('socks5 proxy disabled by configuration');
+  }
+
+  if (engines.length === 0) {
+    logger.warn('all proxy engines are disabled; proxyd is running the control IPC only');
+  }
+
   logger.info(
     {
       allowPrivate: config.policy.allowPrivate,
@@ -90,10 +138,6 @@ async function runProxyd() {
     logger.warn('PROXY_AUTH is ignored by proxyd; it only applies to the legacy server.js entrypoint');
   }
 
-  if (config.proxy.socks5.enabled) {
-    logger.warn('SOCKS5 is configured but its engine arrives in Phase 4; no SOCKS5 listener started');
-  }
-
   const ipc = new ProxyIpcClient({
     socketPath: FILES.controlSocket,
     tokenPath: FILES.controlToken,
@@ -101,6 +145,7 @@ async function runProxyd() {
     getSnapshot: () => ({
       registry: registry.snapshot({ limit: 100 }),
       limits: limits.snapshot(),
+      services,
       health: {
         pid: process.pid,
         rssBytes: process.memoryUsage().rss,
@@ -135,7 +180,7 @@ async function runProxyd() {
   installShutdown(async (signal) => {
     logger.info({ signal }, 'stopping proxyd');
     ipc.stop();
-    await proxy.stop();
+    await Promise.allSettled(engines.map((engine) => engine.stop()));
   });
 }
 

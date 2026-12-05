@@ -87,6 +87,17 @@ function overridesFromEnv(env) {
   setPath(overrides, ['proxy', 'socks5', 'enabled'], envBool(env, 'SOCKS5_ENABLED'));
   setPath(overrides, ['proxy', 'socks5', 'port'], envInt(env, 'SOCKS5_PORT'));
   setPath(overrides, ['proxy', 'socks5', 'bindHost'], env.SOCKS5_HOST || undefined);
+  setPath(overrides, ['proxy', 'socks5', 'idleTimeoutMs'], envInt(env, 'SOCKS5_IDLE_TIMEOUT_MS'));
+  setPath(
+    overrides,
+    ['proxy', 'socks5', 'connectTimeoutMs'],
+    envInt(env, 'SOCKS5_CONNECT_TIMEOUT_MS')
+  );
+  setPath(
+    overrides,
+    ['proxy', 'socks5', 'handshakeTimeoutMs'],
+    envInt(env, 'SOCKS5_HANDSHAKE_TIMEOUT_MS')
+  );
 
   setPath(overrides, ['control', 'port'], envInt(env, 'CONTROL_PORT'));
   setPath(overrides, ['control', 'bindHost'], env.CONTROL_HOST || undefined);

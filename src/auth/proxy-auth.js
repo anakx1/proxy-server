@@ -58,6 +58,19 @@ class ProxyAuthState {
     return true;
   }
 
+  /** Verify a username/token pair shared by HTTP Basic and SOCKS5 auth. */
+  verify(username, token) {
+    const normalized = String(username ?? '').trim().toLowerCase();
+    const user = this.users.get(normalized);
+    const provided = Buffer.from(hashToken(String(token ?? '')), 'hex');
+    const expected = Buffer.from(user ? user.tokenHash : DUMMY_HASH, 'hex');
+
+    const matches = provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
+    if (!user || !matches) return { ok: false, reason: 'invalid credentials' };
+
+    return { ok: true, user: { id: user.id, username: user.username } };
+  }
+
   authorize(req) {
     if (!this.required) return { ok: true, user: null };
 
@@ -67,17 +80,7 @@ class ProxyAuthState {
     const separator = credentials.indexOf(':');
     if (separator === -1) return { ok: false, reason: 'malformed credentials' };
 
-    const username = credentials.slice(0, separator).trim().toLowerCase();
-    const token = credentials.slice(separator + 1);
-
-    const user = this.users.get(username);
-    const provided = Buffer.from(hashToken(token), 'hex');
-    const expected = Buffer.from(user ? user.tokenHash : DUMMY_HASH, 'hex');
-
-    const matches = provided.length === expected.length && crypto.timingSafeEqual(provided, expected);
-    if (!user || !matches) return { ok: false, reason: 'invalid credentials' };
-
-    return { ok: true, user: { id: user.id, username: user.username } };
+    return this.verify(credentials.slice(0, separator), credentials.slice(separator + 1));
   }
 }
 

@@ -6,7 +6,7 @@
 Termux (no root)
 └─ supervisor.js
    ├─ controld ── Express (127.0.0.1:8081) ── SQLite (data/proxy.db)
-   └─ proxyd   ── HTTP/CONNECT (127.0.0.1:8080)
+   └─ proxyd   ── HTTP/CONNECT (127.0.0.1:8080) + SOCKS5 (optional :1080)
         ▲
         └── unix socket run/control.sock (0600, token auth)
 ```
@@ -38,7 +38,7 @@ Newline-delimited JSON over `run/control.sock`.
 - `proxyd` → `controld`:
   - `hello` (pid, start time) once after authentication;
   - `snapshot` every second: registry counts, connection entries, limiter
-    active/banned/rejection counters, health;
+    active/banned/rejection counters, enabled engine addresses, health;
   - `result` responses to commands.
 - `controld` → `proxyd`:
   - `welcome`;
@@ -58,9 +58,11 @@ Two independent credential systems:
 
 **Proxy users.** `controld` generates a 32-byte `ppp_…` token, returns it once,
 and stores only its SHA-256 hash. The auth snapshot contains hashes, never
-plaintext. `proxyd` verifies `Proxy-Authorization: Basic base64(username:token)`
-with a hash comparison and `timingSafeEqual`; unknown usernames still perform a
-dummy comparison. No database access and no scrypt in the proxy hot path.
+plaintext. HTTP verifies `Proxy-Authorization: Basic base64(username:token)`;
+SOCKS5 verifies the RFC 1929 username/password subnegotiation using the same
+token. Both use a hash comparison and `timingSafeEqual`; unknown usernames still
+perform a dummy comparison. No database access and no scrypt in the proxy hot
+path.
 
 **Administrators.** Passwords are scrypt hashes (`N=32768, r=8, p=1`, parameters
 embedded in the hash for future rehashing). Login creates a row in `sessions`
@@ -100,17 +102,22 @@ connection. The order matters:
    or `connectToAddresses()` for CONNECT. The hostname is never re-resolved
    between validation and connect.
 
-Policy failures return `403`; DNS failures return `502`; limiter failures return
-`429` (rate), `503` (capacity) or `403` (ban). Policy and rate-limit violations
+HTTP policy failures return `403`; DNS failures return `502`; limiter failures
+return `429` (rate), `503` (capacity) or `403` (ban). SOCKS5 maps the same
+outcomes to reply codes: `0x02` (not allowed) for policy, rate and ban, `0x04`
+(host unreachable) for DNS, and `0x01` (general failure) for capacity. Policy and
+rate-limit violations
 increment per-IP/per-user counters; reaching `violationThreshold` inside
 `violationWindowMs` creates an in-memory ban for `banDurationMs`. Bans are
 intentionally not durable in Phase 3: `proxyd` has no database access, and a
 restart clears abuse state. Durable audit/history belongs to later phases.
 
 The limiter and policy are constructed in `src/index.js` for `proxyd` and
-injected into the engine; `server.js` gets defaults from the same config schema.
-The proxy snapshot sent over IPC includes active count, configured maxima, ban
-count and rejection counters, which the dashboard displays.
+injected into both engines, so SOCKS5 and HTTP share active counts, rates and
+bans. `server.js` gets defaults from the same config schema but starts only the
+legacy HTTP engine. The proxy snapshot sent over IPC includes active count,
+configured maxima, ban count, rejection counters and enabled engine addresses,
+which the dashboard displays.
 
 ## Configuration
 
@@ -127,7 +134,9 @@ Safety guards run at startup:
    tokens; `loadConfig({platform:true})` is used by platform roles.
 3. The control plane must stay on loopback; remote dashboard access and TLS are
    Phase 8.
-4. SOCKS5 must stay on loopback until its auth exists (Phase 4).
+4. SOCKS5 may bind the LAN only with `security.allowLan=true` and the platform
+   `proxyd`; it always requires per-user username/password tokens and has no
+   no-auth or legacy shared-auth mode.
 5. Destination private/loopback/link-local access is denied by default; cloud
    metadata and special/reserved ranges are always denied.
 
@@ -153,6 +162,7 @@ setup-token hash, CSRF secret and auth revision live in `app_meta`.
 |---|---|
 | `src/index.js` | Process dispatcher and lifecycle/signal handling |
 | `src/proxy/http-legacy.js` | HTTP forwarding, CONNECT tunnels, auth interface, policy/limiter integration, timeouts |
+| `src/proxy/socks5.js` | SOCKS5 TCP CONNECT (RFC 1928), username/password auth (RFC 1929), shared policy/limits, DNS-pinned connects |
 | `src/proxy/policy.js` | Destination host/port/CIDR/special-range policy and DNS validation |
 | `src/proxy/limits.js` | Per-IP/user rates, connection capacity, violations and temporary bans |
 | `src/proxy/net-utils.js` | Pinned DNS lookup and validated-address CONNECT |
@@ -207,3 +217,14 @@ setup-token hash, CSRF secret and auth revision live in `app_meta`.
 - Rejections use `403`/`429`/`503`, DNS failures use `502`: ✅
 - Limits/bans visible in IPC snapshots, `/api/status` and dashboard: ✅
 - Test suite green: ✅ 78/78
+
+## Phase 4 exit criteria
+
+- SOCKS5 TCP CONNECT works with per-user username/password auth (RFC 1929): ✅
+- No-auth method is rejected; BIND/UDP ASSOCIATE return command-not-supported: ✅
+- IPv4, IPv6 and domain address types are parsed; validated addresses are pinned: ✅
+- Destination policy, blocked ports, limits and bans are shared with HTTP: ✅
+- Revoking/rotating a proxy token affects the next SOCKS5 handshake: ✅
+- `proxyd` starts/stops HTTP and SOCKS5 according to their `enabled` flags: ✅
+- Dashboard exposes SOCKS5 state and per-protocol live connection counts: ✅
+- Test suite green: ✅ 91/91

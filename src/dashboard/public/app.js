@@ -33,7 +33,7 @@ function setText(id, text, tone) {
   const node = document.getElementById(id);
   if (!node) return;
   node.textContent = text;
-  if (tone) node.className = `value ${tone}`;
+  if (tone !== undefined) node.className = tone ? `value ${tone}` : 'value';
 }
 
 async function refreshStatus() {
@@ -43,15 +43,33 @@ async function refreshStatus() {
     document.getElementById('control-version').textContent = `v${status.version} · phase ${status.phase}`;
 
     const proxy = status.proxy || {};
+    const services = proxy.services || {};
+    const httpService = services.http || {};
+    const socksService = services.socks5 || {};
+    const httpHint = httpService.enabled ? `http :${httpService.port}` : 'http off';
+
     if (proxy.connected && proxy.fresh) {
       setText('proxy-status', 'online', 'ok');
-      document.getElementById('proxy-pid').textContent = proxy.pid ? `pid ${proxy.pid}` : '';
+      document.getElementById('proxy-pid').textContent =
+        `${proxy.pid ? `pid ${proxy.pid} · ` : ''}${httpHint}`;
     } else if (proxy.connected) {
       setText('proxy-status', 'stale', 'warn');
       document.getElementById('proxy-pid').textContent = 'no recent snapshot';
     } else {
       setText('proxy-status', 'offline', 'bad');
       document.getElementById('proxy-pid').textContent = 'not connected to control IPC';
+    }
+
+    if (!proxy.connected) {
+      setText('socks5-status', 'offline', 'bad');
+      document.getElementById('socks5-detail').textContent = 'proxyd not connected';
+    } else if (socksService.enabled) {
+      setText('socks5-status', 'listening', 'ok');
+      document.getElementById('socks5-detail').textContent =
+        `${socksService.host}:${socksService.port} · username/password`;
+    } else {
+      setText('socks5-status', 'disabled', '');
+      document.getElementById('socks5-detail').textContent = 'SOCKS5_ENABLED=false';
     }
 
     setText('proxy-connections', String(proxy.connections ?? 0));

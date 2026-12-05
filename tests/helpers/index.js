@@ -167,6 +167,153 @@ function openTunnel({ proxyPort, authority, timeoutMs = 3000 } = {}) {
   });
 }
 
+/** Minimal buffered reader used by the SOCKS5 test client. */
+function socketReader(socket) {
+  let buffer = Buffer.alloc(0);
+  const waiters = [];
+  let failure = null;
+  let ended = false;
+
+  const settle = (err) => {
+    if (!failure) failure = err;
+    ended = true;
+    while (waiters.length) waiters.shift().reject(failure);
+  };
+  const pump = () => {
+    while (waiters.length) {
+      const waiter = waiters[0];
+      if (buffer.length < waiter.n) break;
+      waiters.shift();
+      const out = buffer.subarray(0, waiter.n);
+      buffer = buffer.subarray(waiter.n);
+      waiter.resolve(out);
+    }
+  };
+
+  const onData = (chunk) => {
+    buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+    pump();
+  };
+  const onClose = () => settle(new Error('socket closed'));
+  const onError = (err) => settle(err);
+
+  socket.on('data', onData);
+  socket.once('close', onClose);
+  socket.once('error', onError);
+
+  return {
+    read(n) {
+      if (failure) return Promise.reject(failure);
+      if (buffer.length >= n) {
+        const out = buffer.subarray(0, n);
+        buffer = buffer.subarray(n);
+        return Promise.resolve(out);
+      }
+      if (ended) return Promise.reject(new Error('socket closed'));
+      return new Promise((resolve, reject) => waiters.push({ n, resolve, reject }));
+    },
+    detach() {
+      socket.removeListener('data', onData);
+      socket.removeListener('close', onClose);
+      socket.removeListener('error', onError);
+      const rest = buffer;
+      buffer = Buffer.alloc(0);
+      return rest;
+    },
+  };
+}
+
+function encodeSocks5Address(host) {
+  const family = net.isIP(host);
+  if (family === 4) {
+    return Buffer.from([1, ...String(host).split('.').map((part) => Number(part))]);
+  }
+  if (family === 6) {
+    const { ipv6ToBuffer } = require('../../src/proxy/socks5');
+    return Buffer.concat([Buffer.from([4]), ipv6ToBuffer(host)]);
+  }
+  const bytes = Buffer.from(String(host), 'utf8');
+  if (!bytes.length || bytes.length > 255) throw new Error('invalid SOCKS5 test host');
+  return Buffer.concat([Buffer.from([3, bytes.length]), bytes]);
+}
+
+/**
+ * Perform a complete SOCKS5 username/password handshake and CONNECT request.
+ * Returns the live socket, negotiated method, auth status and reply code.
+ */
+async function socks5Connect({
+  proxyPort,
+  host = '127.0.0.1',
+  port,
+  username = '',
+  password = '',
+  method = 2,
+  command = 1,
+  timeoutMs = 3000,
+} = {}) {
+  const socket = net.connect(proxyPort, '127.0.0.1');
+  socket.setNoDelay(true);
+  socket.setTimeout(timeoutMs, () => socket.destroy(new Error('SOCKS5 test timeout')));
+  const reader = socketReader(socket);
+  await new Promise((resolve, reject) => {
+    socket.once('connect', resolve);
+    socket.once('error', reject);
+  });
+
+  socket.write(Buffer.from([5, 1, method]));
+  const greeting = await reader.read(2);
+  const negotiated = greeting[1];
+  if (negotiated !== 2) return { socket, reader, greeting, method: negotiated, authStatus: null, rep: null };
+
+  const user = Buffer.from(String(username), 'utf8');
+  const pass = Buffer.from(String(password), 'utf8');
+  socket.write(
+    Buffer.concat([
+      Buffer.from([1, user.length]),
+      user,
+      Buffer.from([pass.length]),
+      pass,
+    ])
+  );
+  const auth = await reader.read(2);
+  if (auth[1] !== 0) {
+    return { socket, reader, greeting, method: negotiated, authStatus: auth[1], rep: null };
+  }
+
+  const portBytes = Buffer.from([(port >> 8) & 0xff, port & 0xff]);
+  socket.write(
+    Buffer.concat([Buffer.from([5, command, 0]), encodeSocks5Address(host), portBytes])
+  );
+
+  const head = await reader.read(4);
+  let boundAddress;
+  if (head[3] === 1) {
+    boundAddress = [...(await reader.read(4))].join('.');
+  } else if (head[3] === 4) {
+    const bytes = await reader.read(16);
+    const groups = [];
+    for (let index = 0; index < 8; index += 1) groups.push(bytes.readUInt16BE(index * 2).toString(16));
+    boundAddress = groups.join(':');
+  } else if (head[3] === 3) {
+    const length = (await reader.read(1))[0];
+    boundAddress = (await reader.read(length)).toString('utf8');
+  } else {
+    throw new Error(`unexpected SOCKS5 reply address type ${head[3]}`);
+  }
+  const boundPort = (await reader.read(2)).readUInt16BE(0);
+
+  return {
+    socket,
+    reader,
+    greeting,
+    method: negotiated,
+    authStatus: auth[1],
+    rep: head[1],
+    boundAddress,
+    boundPort,
+  };
+}
+
 module.exports = {
   tmpDir,
   rmrf,
@@ -176,4 +323,5 @@ module.exports = {
   testConfig,
   httpThroughProxy,
   openTunnel,
+  socks5Connect,
 };

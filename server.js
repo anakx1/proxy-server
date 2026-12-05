@@ -23,6 +23,11 @@ async function main() {
     { host: address.address, port: address.port, auth: Boolean(config.proxy.http.legacyAuth) },
     'proxy listening (legacy entrypoint)'
   );
+  if (config.proxy.socks5.enabled) {
+    logger.warn(
+      'SOCKS5 is only started by the platform proxyd; the legacy server.js entrypoint serves HTTP only'
+    );
+  }
 
   let stopping = false;
   const shutdown = async (signal) => {
