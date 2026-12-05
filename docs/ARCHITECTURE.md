@@ -143,6 +143,27 @@ table from it. Both endpoints read the latest cached IPC snapshot, so monitoring
 never delays a proxy connection. Rates and totals reset when `proxyd` restarts;
 durable history and analytics are Phase 7.
 
+## Dashboard UI
+
+`src/dashboard/public/` is a dependency-free single-page application served as
+static assets by `controld`. It is available only after an admin session is
+established and is currently bound to loopback.
+
+- Hash routes select Overview, Traffic, Users and Activity without full page
+  reloads; no proxy or database connection is touched when switching views.
+- `/api/status` and `/api/monitor` are polled every three seconds while the page
+  is visible. The monitor view renders the last 60 bandwidth samples as an SVG
+  path, and the table/protocol/user views all come from the cached IPC snapshot.
+- Users are managed through the existing admin API (`GET/POST/PATCH/DELETE
+  /api/users` and token rotation); notes are edited in a modal and new tokens are
+  shown once. Activity is read through `/api/audit?limit=100` and filtered
+  client-side.
+- The UI uses only same-origin CSS and JavaScript and builds DOM nodes with
+  `textContent`, so it works with the Helmet CSP and does not introduce an
+  external asset or HTML-injection path.
+- Polling users/audit is deliberately non-aggressive: those lists refresh on
+  load, manual refresh and after mutations, while status/monitor stay live.
+
 ## Configuration
 
 Precedence: built-in defaults → `config/default.json` → environment variables.
@@ -203,6 +224,7 @@ setup-token hash, CSRF secret and auth revision live in `app_meta`.
 | `src/control/server.js` | Express API, helmet, cookie-gated pages, static dashboard |
 | `src/control/middleware.js` | Session, CSRF, Origin checks, async wrapper |
 | `src/control/routes/` | Setup/login/session and user management endpoints |
+| `src/dashboard/public/` | Hash-routed dashboard, bandwidth chart, user/activity views, login/setup pages |
 | `src/db/connection.js` | Open/pragmas/migrations/transactions |
 | `src/db/repositories/` | Users, admins, sessions, audit, meta |
 | `src/db/backup.js` | Online backup + checksum |
@@ -262,3 +284,14 @@ setup-token hash, CSRF secret and auth revision live in `app_meta`.
 - Admin-only `/api/monitor`; `/api/status` includes bandwidth summary: ✅
 - Dashboard shows live bandwidth and active traffic without affecting tunnels: ✅
 - Test suite green: ✅ 93/93
+
+## Phase 6 exit criteria
+
+- Dashboard has routed Overview, Traffic, Users and Activity views: ✅
+- Live bandwidth chart renders proxyd's bounded history: ✅
+- Active connections, per-protocol and per-user byte tables are filterable: ✅
+- Users can be created, filtered, annotated, enabled/disabled, rotated and deleted: ✅
+- Audit activity is visible and filterable without leaving the dashboard: ✅
+- Polling and UI interactions never block or restart proxy tunnels: ✅
+- No external assets; responsive layout for phone and desktop: ✅
+- Test suite green: ✅ 96/96

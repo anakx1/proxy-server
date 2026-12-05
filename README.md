@@ -2,13 +2,14 @@
 
 A self-hosted proxy platform for Termux/Android (and any Node.js host), built in
 phases. Phase 0 was inspection and planning; **Phases 1 (foundation), 2
-(identity), 3 (destination policy), 4 (SOCKS5) and 5 (live monitoring) are
-complete**.
+(identity), 3 (destination policy), 4 (SOCKS5), 5 (live monitoring) and 6
+(dashboard UI) are complete**.
 
 The proxy runs inside a two-process architecture with a control plane, SQLite
 persistence, IPC, structured logging, per-user proxy tokens, admin sessions,
 HTTP/HTTPS and SOCKS5 engines, destination validation/SSRF protection,
-connection limits, temporary bans and live traffic/bandwidth metrics.
+connection limits, temporary bans, live traffic/bandwidth metrics and a full
+operations dashboard.
 
 ## Status
 
@@ -20,8 +21,8 @@ connection limits, temporary bans and live traffic/bandwidth metrics.
 | 3 | Destination policy: SSRF/private-IP/port rules, limits, bans | ✅ done |
 | 4 | SOCKS5 engine with shared auth, policy and limits | ✅ **done** |
 | 5 | Live monitoring and bandwidth | ✅ **done** |
-| 6 | Dashboard UI | next |
-| 7 | History, analytics, retention, backups | planned |
+| 6 | Dashboard UI | ✅ **done** |
+| 7 | History, analytics, retention, backups | next |
 | 8 | Security hardening, audit UI, dashboard TLS | planned |
 | 9 | Termux deployment (boot, wake lock, supervisor) | planned |
 
@@ -62,7 +63,7 @@ flow and module responsibilities.
 ```bash
 cd ~/proxy-server
 npm install
-npm test          # 93 unit + integration tests
+npm test          # 96 unit + integration tests
 ```
 
 ## Run
@@ -253,6 +254,27 @@ ALLOW_PRIVATE_DESTINATIONS=true POLICY_ALLOWED_HOSTS=nas.home \
   POLICY_ALLOWED_CIDRS=192.168.1.50/32 npm run start:platform
 ```
 
+## Dashboard
+
+The dashboard is a dependency-free single-page UI served by `controld` on
+loopback. It has four hash-routed views:
+
+- **Overview** — control-plane, HTTP and SOCKS5 health, database state, active
+  connection/bandwidth totals, service endpoints, traffic mix and recent audit
+  events;
+- **Traffic** — live SVG bandwidth history from the proxyd IPC samples, active
+  connections with client-side filtering, and per-protocol/per-user byte tables;
+- **Users** — create, filter, edit notes, enable/disable, rotate tokens and
+  delete per-device proxy users; tokens are shown once in a modal;
+- **Activity** — the recent audit trail with client-side filtering.
+
+Status and monitoring endpoints are polled every three seconds while the page is
+visible. Users and audit data are refreshed on load, manual refresh and after
+mutations. All data is fetched from the existing admin APIs; the UI never talks
+to the database or proxy directly, and monitoring never blocks a tunnel. The UI
+uses no external JavaScript, fonts or CSS, which keeps the loopback dashboard
+offline-friendly and compatible with the Helmet CSP.
+
 ## Authentication model
 
 Two separate credential systems:
@@ -324,6 +346,8 @@ history. Durable analytics and retention belong to Phase 7.
 - live connection registry totals, per-protocol/user aggregation, eviction
   accounting, bandwidth rates and bounded history;
 - admin-only `/api/monitor` and bandwidth fields in `/api/status`;
+- dashboard shell/routing markup, script syntax, element-ID consistency,
+  no-external-assets policy and responsive CSS;
 - destination host/port/CIDR policy, private/loopback/link-local/metadata ranges,
   DNS-rebinding rejection and DNS failure handling;
 - per-IP/user rate limits, connection capacity, temporary bans and snapshots;
@@ -352,17 +376,17 @@ src/db/                   node:sqlite connection, migrations, backup, repositori
 src/config/               config loader
 src/logging/              pino logger with redaction
 src/shared/               config schema, IP/CIDR helpers, constants, errors
-src/dashboard/public/     login, setup and management UI
+src/dashboard/public/     hash-routed dashboard, login and setup UI
 scripts/                  supervisor, start/stop
 tests/                    unit + integration tests
 ```
 
 ## Roadmap
 
-Phase 5 is complete: live HTTP/CONNECT/SOCKS5 connection entries, per-protocol
-and per-user byte totals, aggregate up/down rates and a bounded history now feed
-the dashboard through the admin-only monitoring API. Phase 6 is next: the full
-dashboard UI, followed by analytics/history, hardening/TLS and Termux deployment.
+Phase 6 is complete: the dashboard now provides routed Overview, Traffic, Users
+and Activity views, live bandwidth history, client-side filters, user-note
+editing and modal token handling. Phase 7 is next: durable history, analytics,
+retention and backups, followed by hardening/TLS and Termux deployment.
 
 ## License
 

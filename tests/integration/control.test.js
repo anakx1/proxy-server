@@ -117,7 +117,7 @@ test('setup, login, sessions, CSRF, user CRUD and auth-state IPC', async (t) => 
   // --- admin API ------------------------------------------------------------
   const status = await jsonFetch(`${base}/api/status`, { cookie });
   assert.equal(status.response.status, 200);
-  assert.equal(status.data.phase, 5);
+  assert.equal(status.data.phase, 6);
   assert.equal(status.data.admin.username, 'admin');
   assert.equal(status.data.auth.users, 0);
   assert.equal(status.data.auth.setupRequired, false);
@@ -146,6 +146,15 @@ test('setup, login, sessions, CSRF, user CRUD and auth-state IPC', async (t) => 
 
   const listed = await jsonFetch(`${base}/api/users`, { cookie });
   assert.equal(listed.data.users.length, 1);
+
+  const updatedNote = await jsonFetch(`${base}/api/users/1`, {
+    method: 'PATCH',
+    cookie,
+    csrf,
+    body: { note: 'edited from the dashboard' },
+  });
+  assert.equal(updatedNote.response.status, 200);
+  assert.equal(updatedNote.data.user.note, 'edited from the dashboard');
 
   // --- IPC pushes the new auth snapshot and live monitoring -----------------
   let authState = null;
@@ -239,7 +248,10 @@ test('setup, login, sessions, CSRF, user CRUD and auth-state IPC', async (t) => 
   // --- page + audit ---------------------------------------------------------
   const dashboard = await fetch(`${base}/`, { headers: { cookie } });
   assert.equal(dashboard.status, 200);
-  assert.match(await dashboard.text(), /Personal Proxy Platform/);
+  const dashboardHtml = await dashboard.text();
+  assert.match(dashboardHtml, /Personal Proxy Platform/);
+  assert.match(dashboardHtml, /id="view-overview"/);
+  assert.match(dashboardHtml, /data-view-link="users"/);
 
   const audit = await jsonFetch(`${base}/api/audit?limit=20`, { cookie });
   assert.equal(audit.response.status, 200);
