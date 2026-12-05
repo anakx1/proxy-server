@@ -13,6 +13,7 @@ const {
   closeServer,
   httpThroughProxy,
   openTunnel,
+  waitFor,
 } = require('../helpers');
 
 function startOrigin() {
@@ -40,7 +41,14 @@ test('forwards plain HTTP requests and tracks registry totals', async (t) => {
 
   assert.equal(response.status, 200);
   assert.equal(response.body, 'origin:/hello?x=1');
-  assert.ok(registry.snapshot().totalSeen >= 1);
+
+  const snapshot = await waitFor(() => {
+    const current = registry.snapshot();
+    return current.totals.bytesDown > 0 ? current : null;
+  });
+  assert.equal(snapshot.totalSeen, 1);
+  assert.equal(snapshot.count, 0);
+  assert.ok(snapshot.totals.bytesDown > 0);
 });
 
 test('requires credentials when legacy auth is configured', async (t) => {

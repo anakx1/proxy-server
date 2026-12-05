@@ -16,6 +16,34 @@ const { countAdmins } = require('../auth/setup');
 const { countEnabledUsers } = require('../db/repositories/users');
 const { listAudit } = require('../db/repositories/audit');
 
+function monitorPayload(proxy) {
+  const snapshot = proxy.snapshot || {};
+  const registry = snapshot.registry || {};
+
+  return {
+    connected: proxy.connected,
+    fresh: proxy.fresh,
+    pid: proxy.pid,
+    connectedAt: proxy.connectedAt,
+    snapshotAt: snapshot.ts || null,
+    time: new Date().toISOString(),
+    connections: registry.count ?? 0,
+    byProtocol: registry.byProtocol ?? {},
+    protocols: registry.protocols ?? {},
+    byUser: registry.byUser ?? {},
+    totalSeen: registry.totalSeen ?? 0,
+    peakConnections: registry.peakConnections ?? 0,
+    startedAt: registry.startedAt ?? null,
+    totals: registry.totals ?? null,
+    bandwidth: registry.bandwidth ?? null,
+    history: Array.isArray(registry.history) ? registry.history : [],
+    entries: Array.isArray(registry.entries) ? registry.entries : [],
+    services: snapshot.services ?? {},
+    limits: snapshot.limits ?? null,
+    health: snapshot.health ?? null,
+  };
+}
+
 /**
  * Control-plane HTTP server. The dashboard and management API are admin-only;
  * /healthz and the setup/login endpoints are public but loopback-bound by
@@ -87,11 +115,18 @@ function createControlServer({
         connections: snapshot.registry?.count ?? 0,
         byProtocol: snapshot.registry?.byProtocol ?? {},
         totalSeen: snapshot.registry?.totalSeen ?? 0,
+        peakConnections: snapshot.registry?.peakConnections ?? 0,
+        totals: snapshot.registry?.totals ?? null,
+        bandwidth: snapshot.registry?.bandwidth ?? null,
         services: snapshot.services ?? {},
         limits: snapshot.limits ?? null,
         health: snapshot.health ?? null,
       },
     });
+  });
+
+  app.get('/api/monitor', adminOnly, (req, res) => {
+    res.json(monitorPayload(ipc.getStatus()));
   });
 
   app.get('/api/audit', adminOnly, (req, res) => {

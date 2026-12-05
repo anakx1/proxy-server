@@ -72,6 +72,9 @@ test('setup, login, sessions, CSRF, user CRUD and auth-state IPC', async (t) => 
   const anonymousStatus = await jsonFetch(`${base}/api/status`);
   assert.equal(anonymousStatus.response.status, 401);
 
+  const anonymousMonitor = await jsonFetch(`${base}/api/monitor`);
+  assert.equal(anonymousMonitor.response.status, 401);
+
   const root = await fetch(`${base}/`, { redirect: 'manual' });
   assert.equal(root.status, 302);
   assert.equal(root.headers.get('location'), '/setup');
@@ -114,7 +117,7 @@ test('setup, login, sessions, CSRF, user CRUD and auth-state IPC', async (t) => 
   // --- admin API ------------------------------------------------------------
   const status = await jsonFetch(`${base}/api/status`, { cookie });
   assert.equal(status.response.status, 200);
-  assert.equal(status.data.phase, 4);
+  assert.equal(status.data.phase, 5);
   assert.equal(status.data.admin.username, 'admin');
   assert.equal(status.data.auth.users, 0);
   assert.equal(status.data.auth.setupRequired, false);
@@ -144,13 +147,51 @@ test('setup, login, sessions, CSRF, user CRUD and auth-state IPC', async (t) => 
   const listed = await jsonFetch(`${base}/api/users`, { cookie });
   assert.equal(listed.data.users.length, 1);
 
-  // --- IPC pushes the new auth snapshot ------------------------------------
+  // --- IPC pushes the new auth snapshot and live monitoring -----------------
   let authState = null;
+  const monitorSnapshot = {
+    ts: Date.now(),
+    registry: {
+      count: 1,
+      byProtocol: { http: 1 },
+      protocols: { http: { connections: 1, bytesUp: 1234, bytesDown: 5678 } },
+      byUser: { phone: { connections: 1, bytesUp: 1234, bytesDown: 5678 } },
+      totalSeen: 1,
+      peakConnections: 1,
+      startedAt: Date.now() - 1000,
+      totals: {
+        bytesUp: 1234,
+        bytesDown: 5678,
+        completedBytesUp: 0,
+        completedBytesDown: 0,
+        connections: 1,
+      },
+      bandwidth: { upBps: 100, downBps: 200, windowMs: 1000, sampledAt: Date.now() },
+      history: [{ ts: Date.now(), upBps: 100, downBps: 200, connections: 1 }],
+      entries: [
+        {
+          id: 1,
+          protocol: 'http',
+          user: 'phone',
+          clientIp: '127.0.0.1',
+          destHost: 'example.com',
+          destPort: 80,
+          startedAt: Date.now() - 1000,
+          durationMs: 1000,
+          bytesUp: 1234,
+          bytesDown: 5678,
+        },
+      ],
+    },
+    services: { http: 'online', socks5: 'disabled' },
+    limits: { activeConnections: 0 },
+    health: { code: 'ok' },
+  };
   client = new ProxyIpcClient({
     socketPath,
     tokenPath,
     intervalMs: 50,
-    getSnapshot: () => ({ registry: { count: 0, byProtocol: {}, totalSeen: 0, entries: [] } }),
+    getSnapshot: () => monitorSnapshot,
     onAuthState: (state) => {
       authState = state;
     },
@@ -159,6 +200,21 @@ test('setup, login, sessions, CSRF, user CRUD and auth-state IPC', async (t) => 
 
   await waitFor(() => ipc.getStatus().connected);
   await waitFor(() => authState && authState.revision >= 1);
+  await waitFor(() => ipc.getStatus().snapshot?.registry?.entries?.length === 1);
+
+  const monitor = await jsonFetch(`${base}/api/monitor`, { cookie });
+  assert.equal(monitor.response.status, 200);
+  assert.equal(monitor.data.connected, true);
+  assert.equal(monitor.data.connections, 1);
+  assert.equal(monitor.data.bandwidth.downBps, 200);
+  assert.equal(monitor.data.protocols.http.bytesDown, 5678);
+  assert.equal(monitor.data.entries[0].destHost, 'example.com');
+  assert.equal(monitor.data.entries[0].bytesDown, 5678);
+
+  const statusWithTraffic = await jsonFetch(`${base}/api/status`, { cookie });
+  assert.equal(statusWithTraffic.response.status, 200);
+  assert.equal(statusWithTraffic.data.proxy.bandwidth.downBps, 200);
+  assert.equal(statusWithTraffic.data.proxy.totals.bytesDown, 5678);
 
   assert.equal(authState.required, true);
   assert.equal(authState.users.length, 1);

@@ -2,12 +2,13 @@
 
 A self-hosted proxy platform for Termux/Android (and any Node.js host), built in
 phases. Phase 0 was inspection and planning; **Phases 1 (foundation), 2
-(identity), 3 (destination policy) and 4 (SOCKS5) are complete**.
+(identity), 3 (destination policy), 4 (SOCKS5) and 5 (live monitoring) are
+complete**.
 
 The proxy runs inside a two-process architecture with a control plane, SQLite
 persistence, IPC, structured logging, per-user proxy tokens, admin sessions,
 HTTP/HTTPS and SOCKS5 engines, destination validation/SSRF protection,
-connection limits and temporary bans.
+connection limits, temporary bans and live traffic/bandwidth metrics.
 
 ## Status
 
@@ -18,8 +19,8 @@ connection limits and temporary bans.
 | 2 | Users, per-user auth, admin sessions, management UI | ✅ done |
 | 3 | Destination policy: SSRF/private-IP/port rules, limits, bans | ✅ done |
 | 4 | SOCKS5 engine with shared auth, policy and limits | ✅ **done** |
-| 5 | Live monitoring and bandwidth | next |
-| 6 | Dashboard UI | planned |
+| 5 | Live monitoring and bandwidth | ✅ **done** |
+| 6 | Dashboard UI | next |
 | 7 | History, analytics, retention, backups | planned |
 | 8 | Security hardening, audit UI, dashboard TLS | planned |
 | 9 | Termux deployment (boot, wake lock, supervisor) | planned |
@@ -61,7 +62,7 @@ flow and module responsibilities.
 ```bash
 cd ~/proxy-server
 npm install
-npm test          # 91 unit + integration tests
+npm test          # 93 unit + integration tests
 ```
 
 ## Run
@@ -280,13 +281,29 @@ and remote-access hardening phase.
 | `POST /api/auth/login` | public, throttled | Start an admin session |
 | `GET /api/auth/session` | admin | Current admin + CSRF token |
 | `POST /api/auth/logout` | admin + CSRF | Revoke the session |
-| `GET /api/status` | admin | Version, DB/auth state, proxy connection state, enabled engines, limits/rejections |
+| `GET /api/status` | admin | Version, DB/auth state, proxy connection state, enabled engines, limits/rejections, bandwidth summary |
+| `GET /api/monitor` | admin | Live connections, per-protocol/user active bytes, aggregate totals and bandwidth rates/history |
 | `GET /api/users` | admin | List proxy users (never token hashes) |
 | `POST /api/users` | admin + CSRF | Create a user; returns the token once |
 | `PATCH /api/users/:id` | admin + CSRF | Enable/disable or change the note |
 | `POST /api/users/:id/rotate-token` | admin + CSRF | Issue a new token |
 | `DELETE /api/users/:id` | admin + CSRF | Delete a user |
 | `GET /api/audit?limit=50` | admin | Recent audit events |
+
+### Live monitoring
+
+`proxyd` records the starting client-socket byte counters for every HTTP,
+CONNECT and SOCKS5 connection. When a connection closes its final byte deltas
+are folded into process-lifetime totals, while live entries expose per-connection
+bytes, age, client, user and destination. Each IPC snapshot computes aggregate
+down/up rates from the previous sample and keeps the last 60 rate samples for a
+future sparkline. `/api/monitor` returns the detailed view; `/api/status` carries
+the bandwidth summary. The dashboard polls both every three seconds without
+touching proxy connections.
+
+Monitoring is intentionally in-memory in Phase 5: rates/totals reset when
+`proxyd` restarts, and completed connections are not retained in database
+history. Durable analytics and retention belong to Phase 7.
 
 ## Tests
 
@@ -304,6 +321,9 @@ and remote-access hardening phase.
 - login throttling;
 - admin setup/login/logout, session cookies, CSRF enforcement, user CRUD and audit;
 - IPC token auth, auth-state push and proxy snapshots;
+- live connection registry totals, per-protocol/user aggregation, eviction
+  accounting, bandwidth rates and bounded history;
+- admin-only `/api/monitor` and bandwidth fields in `/api/status`;
 - destination host/port/CIDR policy, private/loopback/link-local/metadata ranges,
   DNS-rebinding rejection and DNS failure handling;
 - per-IP/user rate limits, connection capacity, temporary bans and snapshots;
@@ -339,10 +359,10 @@ tests/                    unit + integration tests
 
 ## Roadmap
 
-Phase 4 is complete: SOCKS5 TCP CONNECT now shares per-user tokens, destination
-policy, DNS-pinned connects, limits and bans with the HTTP engine. Phase 5 is
-next: live monitoring and bandwidth, followed by the full dashboard, analytics,
-hardening/TLS and Termux deployment.
+Phase 5 is complete: live HTTP/CONNECT/SOCKS5 connection entries, per-protocol
+and per-user byte totals, aggregate up/down rates and a bounded history now feed
+the dashboard through the admin-only monitoring API. Phase 6 is next: the full
+dashboard UI, followed by analytics/history, hardening/TLS and Termux deployment.
 
 ## License
 

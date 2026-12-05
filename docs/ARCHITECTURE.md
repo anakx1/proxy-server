@@ -12,8 +12,9 @@ Termux (no root)
 ```
 
 `controld` is the **only** process that opens the database. `proxyd` keeps a
-config snapshot, the current auth snapshot, destination policy state and live
-limiter/bans in memory, serves traffic, and publishes live state over IPC.
+config snapshot, the current auth snapshot, destination policy state, live
+limiter/bans and traffic counters in memory, serves traffic, and publishes live
+state over IPC.
 
 This split exists because `node:sqlite` is synchronous: a database query inside
 the proxy process would block every tunnel. It also means the dashboard can be
@@ -37,7 +38,8 @@ Newline-delimited JSON over `run/control.sock`.
   as the first message: `{"type":"auth","token":"…"}`. Wrong tokens are dropped.
 - `proxyd` → `controld`:
   - `hello` (pid, start time) once after authentication;
-  - `snapshot` every second: registry counts, connection entries, limiter
+  - `snapshot` every second: live connection entries, aggregate and
+    per-protocol/per-user byte totals, bandwidth rates/history, limiter
     active/banned/rejection counters, enabled engine addresses, health;
   - `result` responses to commands.
 - `controld` → `proxyd`:
@@ -119,6 +121,28 @@ legacy HTTP engine. The proxy snapshot sent over IPC includes active count,
 configured maxima, ban count, rejection counters and enabled engine addresses,
 which the dashboard displays.
 
+## Live monitoring
+
+Every HTTP request, CONNECT tunnel and SOCKS5 tunnel adds an entry to
+`ConnectionRegistry` with the client socket's starting `bytesRead` and
+`bytesWritten`. The registry is deliberately in-memory and bounded:
+
+- active entries show protocol, user, client IP, destination, age and live byte
+  deltas;
+- when an entry closes (or is evicted at the 2,000-entry cap) its final deltas
+  are folded into process-lifetime completed totals;
+- each snapshot sums active and completed bytes, computes up/down bytes/second
+  from the previous sample, and keeps the last 60 rate samples;
+- aggregate per-protocol and per-user active byte totals are included; the
+  detailed live list is capped at 100 entries per snapshot.
+
+`/api/status` exposes the bandwidth/totals summary. The admin-only
+`/api/monitor` endpoint exposes the live entries, per-protocol/per-user maps,
+rates and history, and the dashboard renders the bandwidth card and live traffic
+table from it. Both endpoints read the latest cached IPC snapshot, so monitoring
+never delays a proxy connection. Rates and totals reset when `proxyd` restarts;
+durable history and analytics are Phase 7.
+
 ## Configuration
 
 Precedence: built-in defaults → `config/default.json` → environment variables.
@@ -167,7 +191,7 @@ setup-token hash, CSRF secret and auth revision live in `app_meta`.
 | `src/proxy/limits.js` | Per-IP/user rates, connection capacity, violations and temporary bans |
 | `src/proxy/net-utils.js` | Pinned DNS lookup and validated-address CONNECT |
 | `src/proxy/parse.js` | Strict `host:port` parsing (crash-vector regression) |
-| `src/proxy/registry.js` | Live connection registry and byte deltas |
+| `src/proxy/registry.js` | Live connection registry, byte totals, rates and bounded history |
 | `src/shared/ip.js` | IP normalization, CIDR parsing/matching and address classification |
 | `src/auth/proxy-auth.js` | In-memory proxy token verifier fed by IPC |
 | `src/auth/passwords.js` | scrypt hash/verify/rehash policy |
@@ -228,3 +252,13 @@ setup-token hash, CSRF secret and auth revision live in `app_meta`.
 - `proxyd` starts/stops HTTP and SOCKS5 according to their `enabled` flags: ✅
 - Dashboard exposes SOCKS5 state and per-protocol live connection counts: ✅
 - Test suite green: ✅ 91/91
+
+## Phase 5 exit criteria
+
+- Registry tracks live HTTP/CONNECT/SOCKS5 entries with per-connection bytes: ✅
+- Completed and evicted connections fold their bytes into aggregate totals: ✅
+- Per-protocol/per-user active byte totals and peak/lifetime counts: ✅
+- Aggregate up/down rates and bounded history computed without DB access: ✅
+- Admin-only `/api/monitor`; `/api/status` includes bandwidth summary: ✅
+- Dashboard shows live bandwidth and active traffic without affecting tunnels: ✅
+- Test suite green: ✅ 93/93

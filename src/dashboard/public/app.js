@@ -36,6 +36,101 @@ function setText(id, text, tone) {
   if (tone !== undefined) node.className = tone ? `value ${tone}` : 'value';
 }
 
+function formatBytes(value) {
+  const bytes = Math.max(0, Number(value) || 0);
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+
+  const units = ['KB', 'MB', 'GB', 'TB'];
+  let size = bytes / 1024;
+  let index = 0;
+  while (size >= 1024 && index < units.length - 1) {
+    size /= 1024;
+    index += 1;
+  }
+  return `${size.toFixed(size >= 100 ? 0 : 1)} ${units[index]}`;
+}
+
+function formatRate(value) {
+  return `${formatBytes(value)}/s`;
+}
+
+function formatAge(ms) {
+  const seconds = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h ${minutes % 60}m`;
+}
+
+function renderConnections(entries, monitor = {}) {
+  const body = document.getElementById('connections-body');
+  body.textContent = '';
+
+  if (!entries.length) {
+    const row = document.createElement('tr');
+    const td = cell(row, monitor.connected ? 'No active connections.' : 'proxyd is not connected.', 'hint');
+    td.colSpan = 7;
+    body.appendChild(row);
+  } else {
+    for (const entry of entries) {
+      const row = document.createElement('tr');
+      cell(row, entry.protocol, 'mono');
+      cell(row, entry.user || '—', 'mono');
+      cell(row, entry.clientIp || '—', 'mono');
+      cell(
+        row,
+        entry.destHost ? `${entry.destHost}:${entry.destPort ?? ''}` : '—',
+        'mono'
+      );
+      cell(row, formatAge(entry.durationMs), 'hint');
+      cell(row, formatBytes(entry.bytesUp), 'mono');
+      cell(row, formatBytes(entry.bytesDown), 'mono');
+      body.appendChild(row);
+    }
+  }
+
+  const totals = monitor.totals || {};
+  document.getElementById('monitor-summary').textContent = monitor.connected
+    ? `${monitor.connections ?? 0} active · peak ${monitor.peakConnections ?? 0} · ` +
+      `${formatBytes(totals.bytesDown)} down / ${formatBytes(totals.bytesUp)} up since start`
+    : 'proxyd is not connected';
+}
+
+async function refreshMonitor() {
+  try {
+    const monitor = await api('/api/monitor');
+    const bandwidth = monitor.bandwidth || {};
+    const totals = monitor.totals || {};
+
+    if (!monitor.connected) {
+      setText('bandwidth-rate', 'offline', 'bad');
+      document.getElementById('bandwidth-total').textContent = 'proxyd not connected';
+    } else if (!monitor.fresh) {
+      setText('bandwidth-rate', 'stale', 'warn');
+      document.getElementById('bandwidth-total').textContent = 'waiting for a fresh snapshot';
+    } else {
+      setText(
+        'bandwidth-rate',
+        `${formatRate(bandwidth.downBps)} ↓ · ${formatRate(bandwidth.upBps)} ↑`,
+        'ok'
+      );
+      document.getElementById('bandwidth-total').textContent =
+        `${formatBytes(totals.bytesDown)} down · ${formatBytes(totals.bytesUp)} up`;
+    }
+
+    renderConnections(monitor.entries || [], monitor);
+  } catch (err) {
+    if (err.status !== 401) {
+      setText('bandwidth-rate', 'error', 'bad');
+      document.getElementById('bandwidth-total').textContent = 'monitor unavailable';
+      document.getElementById('monitor-summary').textContent = 'monitor unavailable';
+    }
+  }
+}
+
 async function refreshStatus() {
   try {
     const status = await api('/api/status');
@@ -272,8 +367,11 @@ async function init() {
     }
   });
 
-  await Promise.allSettled([refreshStatus(), loadUsers(), loadAudit()]);
-  setInterval(refreshStatus, 3000);
+  await Promise.allSettled([refreshStatus(), refreshMonitor(), loadUsers(), loadAudit()]);
+  setInterval(() => {
+    refreshStatus();
+    refreshMonitor();
+  }, 3000);
 }
 
 init();

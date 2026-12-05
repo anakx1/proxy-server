@@ -10,9 +10,9 @@
     <main class="shell">
       <header class="topbar">
         <div>
-          <p class="eyebrow">Phase 4 · SOCKS5 engine</p>
+          <p class="eyebrow">Phase 5 · Live monitoring</p>
           <h1>Personal Proxy Platform</h1>
-          <p class="lede">Manage proxy users, tokens and live service status.</p>
+          <p class="lede">Manage proxy users, tokens, live traffic and service status.</p>
         </div>
         <div class="account">
           <span id="admin-name" class="pill">…</span>
@@ -42,6 +42,11 @@
           <p class="hint" id="proxy-protocols"></p>
         </article>
         <article class="card">
+          <h2>Bandwidth</h2>
+          <p class="value" id="bandwidth-rate">–</p>
+          <p class="hint" id="bandwidth-total">waiting for traffic</p>
+        </article>
+        <article class="card">
           <h2>Policy / limits</h2>
           <p class="value" id="policy-rejections">–</p>
           <p class="hint" id="policy-bans">destination policy</p>
@@ -51,6 +56,31 @@
           <p class="value" id="user-count">–</p>
           <p class="hint" id="db-status">database</p>
         </article>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Live traffic</h2>
+          <span class="hint" id="monitor-summary">waiting for proxyd…</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Protocol</th>
+                <th>User</th>
+                <th>Client</th>
+                <th>Destination</th>
+                <th>Age</th>
+                <th>Up</th>
+                <th>Down</th>
+              </tr>
+            </thead>
+            <tbody id="connections-body">
+              <tr><td colspan="7" class="hint">loading…</td></tr>
+            </tbody>
+          </table>
+        </div>
       </section>
 
       <section class="panel">
