@@ -3,22 +3,22 @@
 /**
  * HTTP/HTTPS forward proxy engine.
  *
- * This is the Phase 0 proxy, extracted into a module and parameterized. Its
- * observable behavior is intentionally unchanged (`node server.js` still works)
- * except for two safety fixes:
- *   - invalid CONNECT ports return 400 instead of throwing and killing the process
- *   - logging is structured and credentials are never logged
- *
- * The platform injects a per-user token authenticator; destination policy and
- * rate limiting arrive in Phase 3.
+ * `node server.js` still works through the legacy authenticator. The platform
+ * injects a per-user token authenticator plus a destination policy and
+ * connection/request limiter. Policy resolution is pinned to the validated
+ * addresses so DNS rebinding cannot swap in a private destination after the
+ * check.
  */
 
 const http = require('node:http');
-const net = require('node:net');
 const crypto = require('node:crypto');
 const { URL } = require('node:url');
 
 const { splitHostPort } = require('./parse');
+const { DestinationPolicy } = require('./policy');
+const { ProxyLimits } = require('./limits');
+const { createPinnedLookup, connectToAddresses } = require('./net-utils');
+const { normalizeHost } = require('../shared/ip');
 
 const HOP_BY_HOP = new Set([
   'connection',
@@ -74,14 +74,90 @@ function basicCredentials(header) {
   }
 }
 
-function sendPlain(res, statusCode, message) {
-  res.writeHead(statusCode, { 'Content-Type': 'text/plain; charset=utf-8' });
+function sendPlain(res, statusCode, message, headers = {}) {
+  if (res.destroyed || res.writableEnded) return;
+  res.writeHead(statusCode, {
+    'Content-Type': 'text/plain; charset=utf-8',
+    ...headers,
+  });
   res.end(`${message}\n`);
 }
 
-function endSocket(socket, statusLine) {
-  if (socket.writable) socket.end(`${statusLine}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-  else socket.destroy();
+function endSocket(socket, statusLine, message = '', headers = {}) {
+  if (!socket.writable) {
+    socket.destroy();
+    return;
+  }
+
+  const body = message ? `${message}\n` : '';
+  const lines = [
+    statusLine,
+    'Content-Type: text/plain; charset=utf-8',
+    `Content-Length: ${Buffer.byteLength(body)}`,
+    'Connection: close',
+    ...Object.entries(headers).map(([key, value]) => `${key}: ${value}`),
+  ];
+  socket.end(`${lines.join('\r\n')}\r\n\r\n${body}`);
+}
+
+function retryHeaders(retryAfterMs) {
+  if (!retryAfterMs || retryAfterMs <= 0) return {};
+  return { 'Retry-After': String(Math.max(1, Math.ceil(retryAfterMs / 1000))) };
+}
+
+function limitResponse(lease) {
+  if (lease.reason === 'rate') {
+    return {
+      status: 429,
+      message: 'Too many requests; slow down and retry',
+      headers: retryHeaders(lease.retryAfterMs),
+    };
+  }
+  if (lease.reason === 'capacity') {
+    return { status: 503, message: 'Proxy is at capacity; retry shortly', headers: {} };
+  }
+  return {
+    status: 403,
+    message: 'Temporarily banned for repeated policy or rate-limit violations',
+    headers: retryHeaders(lease.retryAfterMs),
+  };
+}
+
+function policyResponse(decision) {
+  if (decision.status === 502) {
+    return {
+      status: 502,
+      message: 'Bad gateway: destination could not be resolved',
+      headers: {},
+    };
+  }
+  return {
+    status: decision.status || 403,
+    message: `Destination blocked by policy (${decision.reason})`,
+    headers: retryHeaders(decision.retryAfterMs),
+  };
+}
+
+function statusReason(status) {
+  switch (status) {
+    case 400:
+      return 'Bad Request';
+    case 403:
+      return 'Forbidden';
+    case 429:
+      return 'Too Many Requests';
+    case 502:
+      return 'Bad Gateway';
+    case 503:
+      return 'Service Unavailable';
+    default:
+      return 'Error';
+  }
+}
+
+function safeUrl(target) {
+  // Do not log URL userinfo; proxy credentials must never reach logs.
+  return `${target.protocol}//${target.host}${target.pathname}${target.search}`;
 }
 
 /**
@@ -107,17 +183,33 @@ function createLegacyAuthenticator(secret) {
   };
 }
 
-function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry, authenticator } = {}) {
+function createHttpProxyServer({
+  config,
+  logger = NOOP_LOGGER,
+  registry,
+  authenticator,
+  policy,
+  limits,
+} = {}) {
   if (!config?.proxy?.http) throw new Error('createHttpProxyServer requires config.proxy.http');
 
   const httpConfig = config.proxy.http;
   const log = logger.child ? logger.child({ component: 'http-proxy' }) : logger;
   const auth = authenticator || createLegacyAuthenticator(httpConfig.legacyAuth);
-
-  const server = http.createServer((req, res) => handleRequest(req, res));
+  const policyEngine =
+    policy || new DestinationPolicy({ policy: config.policy || {}, logger: log });
+  const limiter = limits || new ProxyLimits({ config: config.limits || {}, logger: log });
   const sockets = new Set();
 
-  function handleRequest(req, res) {
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      log.error({ err }, 'unhandled HTTP proxy error');
+      if (!res.headersSent) sendPlain(res, 500, 'Internal proxy error');
+      else res.destroy(err);
+    });
+  });
+
+  async function handleRequest(req, res) {
     const started = Date.now();
     const clientIp = req.socket?.remoteAddress || null;
     const authResult = auth.authorize(req);
@@ -132,61 +224,69 @@ function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry, authent
       return;
     }
 
+    const username = authResult.user?.username || null;
+    const lease = limiter.begin({ ip: clientIp, user: username });
+    if (!lease.ok) {
+      limiter.noteRejection(lease.reason, { ip: clientIp, user: username });
+      const response = limitResponse(lease);
+      sendPlain(res, response.status, response.message, response.headers);
+      log.warn(
+        { clientIp, user: username, reason: lease.reason },
+        'proxy request rejected by limiter'
+      );
+      return;
+    }
+
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      lease.release();
+    };
+
     let target;
     try {
       target = new URL(req.url);
     } catch {
-      sendPlain(res, 400, 'Bad request: this is a forward proxy, send absolute URLs like http://example.com/');
-      log.warn({ clientIp, url: req.url }, 'malformed proxy request');
+      release();
+      sendPlain(
+        res,
+        400,
+        'Bad request: this is a forward proxy, send absolute URLs like http://example.com/'
+      );
+      log.warn({ clientIp, method: req.method }, 'malformed proxy request');
       return;
     }
 
     if (target.protocol !== 'http:') {
-      sendPlain(res, 400, `Unsupported protocol for plain requests: ${target.protocol} (use CONNECT for TLS)`);
+      release();
+      sendPlain(
+        res,
+        400,
+        `Unsupported protocol for plain requests: ${target.protocol} (use CONNECT for TLS)`
+      );
       return;
     }
 
-    const headers = stripHopByHop(req.headers);
-    headers.host = target.host;
-    headers.via = headers.via ? `${headers.via}, 1.1 personal-proxy` : '1.1 personal-proxy';
+    const host = normalizeHost(target.hostname);
+    const port = target.port === '' ? 80 : Number(target.port);
+    const url = safeUrl(target);
 
-    let upstream;
-    try {
-      upstream = http.request({
-        protocol: 'http:',
-        hostname: target.hostname,
-        port: target.port || 80,
-        method: req.method,
-        path: target.pathname + target.search,
-        headers,
-        timeout: httpConfig.idleTimeoutMs,
-      });
-    } catch (err) {
-      sendPlain(res, 502, 'Bad gateway');
-      log.error({ err, clientIp }, 'failed to create upstream request');
-      return;
-    }
-
-    const entryId = registry?.add({
-      protocol: 'http',
-      user: authResult.user?.username || null,
-      clientIp,
-      destHost: target.hostname,
-      destPort: Number(target.port) || 80,
-      clientSocket: req.socket,
-    });
-
+    let upstream = null;
+    let entryId = null;
     let logged = false;
+
     const finish = (status) => {
       if (logged) return;
       logged = true;
-      if (entryId) registry.remove(entryId);
+      if (entryId) registry?.remove(entryId);
+      release();
       log.info(
         {
           clientIp,
-          user: authResult.user?.username || null,
+          user: username,
           method: req.method,
-          url: target.href,
+          url,
           status,
           durationMs: Date.now() - started,
         },
@@ -194,7 +294,81 @@ function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry, authent
       );
     };
 
+    res.on('close', () => {
+      if (upstream) upstream.destroy();
+      finish(res.statusCode || 499);
+    });
+
+    let decision;
+    try {
+      decision = await policyEngine.check(host, port);
+    } catch (err) {
+      finish(500);
+      throw err;
+    }
+    if (!decision.ok) {
+      limiter.noteRejection(decision.status === 502 ? 'dns' : 'policy', {
+        ip: clientIp,
+        user: username,
+      });
+      const response = policyResponse(decision);
+      sendPlain(res, response.status, response.message, response.headers);
+      log.warn(
+        {
+          clientIp,
+          user: username,
+          url,
+          reason: decision.reason,
+          status: decision.status,
+        },
+        'destination rejected by policy'
+      );
+      finish(decision.status);
+      return;
+    }
+
+    if (res.destroyed) {
+      finish(499);
+      return;
+    }
+
+    const headers = stripHopByHop(req.headers);
+    headers.host = target.host;
+    headers.via = headers.via ? `${headers.via}, 1.1 personal-proxy` : '1.1 personal-proxy';
+
+    try {
+      upstream = http.request({
+        protocol: 'http:',
+        hostname: host,
+        port,
+        method: req.method,
+        path: target.pathname + target.search,
+        headers,
+        timeout: httpConfig.idleTimeoutMs,
+        lookup: createPinnedLookup(decision.addresses),
+      });
+    } catch (err) {
+      sendPlain(res, 502, 'Bad gateway');
+      log.error({ err, clientIp, user: username, url }, 'failed to create upstream request');
+      finish(502);
+      return;
+    }
+
+    entryId = registry?.add({
+      protocol: 'http',
+      user: username,
+      clientIp,
+      destHost: host,
+      destPort: port,
+      clientSocket: req.socket,
+    });
+
     upstream.on('response', (upstreamRes) => {
+      if (res.destroyed) {
+        upstreamRes.destroy();
+        finish(499);
+        return;
+      }
       res.writeHead(upstreamRes.statusCode, upstreamRes.statusMessage, stripHopByHop(upstreamRes.headers));
       upstreamRes.pipe(res);
       upstreamRes.on('end', () => finish(upstreamRes.statusCode));
@@ -209,19 +383,21 @@ function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry, authent
         return;
       }
       sendPlain(res, 502, 'Bad gateway');
-      log.warn({ clientIp, url: target.href, err }, 'upstream request failed');
+      log.warn({ clientIp, user: username, url, err }, 'upstream request failed');
       finish(502);
-    });
-
-    res.on('close', () => {
-      upstream.destroy();
-      finish(res.statusCode);
     });
 
     req.pipe(upstream);
   }
 
   server.on('connect', (req, clientSocket, head) => {
+    handleConnect(req, clientSocket, head).catch((err) => {
+      log.error({ err }, 'unhandled CONNECT proxy error');
+      endSocket(clientSocket, 'HTTP/1.1 500 Internal Server Error', 'Internal proxy error');
+    });
+  });
+
+  async function handleConnect(req, clientSocket, head) {
     const started = Date.now();
     const clientIp = clientSocket.remoteAddress || null;
     const authResult = auth.authorize(req);
@@ -229,54 +405,60 @@ function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry, authent
     if (!authResult.ok) {
       endSocket(
         clientSocket,
-        'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="proxy"'
+        'HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="proxy"',
+        'Proxy authentication required'
       );
       log.warn({ clientIp, reason: authResult.reason }, 'CONNECT authentication failed');
       return;
     }
 
+    const username = authResult.user?.username || null;
+    const lease = limiter.begin({ ip: clientIp, user: username });
+    if (!lease.ok) {
+      limiter.noteRejection(lease.reason, { ip: clientIp, user: username });
+      const response = limitResponse(lease);
+      endSocket(
+        clientSocket,
+        `HTTP/1.1 ${response.status} ${statusReason(response.status)}`,
+        response.message,
+        response.headers
+      );
+      log.warn({ clientIp, user: username, reason: lease.reason }, 'CONNECT rejected by limiter');
+      return;
+    }
+
+    let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      lease.release();
+    };
+
     const parsed = splitHostPort(req.url, 443);
     if (!parsed) {
-      endSocket(clientSocket, 'HTTP/1.1 400 Bad Request');
-      log.warn({ clientIp, authority: req.url }, 'invalid CONNECT authority');
+      release();
+      endSocket(clientSocket, 'HTTP/1.1 400 Bad Request', 'Invalid CONNECT authority');
+      log.warn({ clientIp }, 'invalid CONNECT authority');
       return;
     }
 
-    const { host, port } = parsed;
-    let upstream;
-    try {
-      upstream = net.connect({ host, port });
-    } catch (err) {
-      endSocket(clientSocket, 'HTTP/1.1 400 Bad Request');
-      log.warn({ clientIp, host, port, err }, 'cannot open tunnel');
-      return;
-    }
-
-    const entryId = registry?.add({
-      protocol: 'connect',
-      user: authResult.user?.username || null,
-      clientIp,
-      destHost: host,
-      destPort: port,
-      clientSocket,
-    });
-
-    let responded = false;
+    const host = normalizeHost(parsed.host);
+    const { port } = parsed;
+    let upstream = null;
+    let entryId = null;
     let logged = false;
-
-    const connectTimer = setTimeout(() => {
-      upstream.destroy(new Error('connect timeout'));
-    }, httpConfig.connectTimeoutMs);
-    if (typeof connectTimer.unref === 'function') connectTimer.unref();
+    let responded = false;
+    let clientClosed = false;
 
     const finish = (status) => {
       if (logged) return;
       logged = true;
-      if (entryId) registry.remove(entryId);
+      if (entryId) registry?.remove(entryId);
+      release();
       log.info(
         {
           clientIp,
-          user: authResult.user?.username || null,
+          user: username,
           destHost: host,
           destPort: port,
           status,
@@ -286,24 +468,90 @@ function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry, authent
       );
     };
 
-    upstream.on('connect', () => {
-      clearTimeout(connectTimer);
-      responded = true;
-      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-      if (head && head.length) upstream.write(head);
-      upstream.pipe(clientSocket);
-      clientSocket.pipe(upstream);
+    clientSocket.once('close', () => {
+      clientClosed = true;
+      if (upstream) upstream.destroy();
+      finish(responded ? 200 : 499);
     });
+    clientSocket.once('error', () => {
+      if (upstream) upstream.destroy();
+      else finish(499);
+    });
+
+    let decision;
+    try {
+      decision = await policyEngine.check(host, port);
+    } catch (err) {
+      release();
+      throw err;
+    }
+    if (!decision.ok) {
+      limiter.noteRejection(decision.status === 502 ? 'dns' : 'policy', {
+        ip: clientIp,
+        user: username,
+      });
+      const response = policyResponse(decision);
+      endSocket(
+        clientSocket,
+        `HTTP/1.1 ${response.status} ${statusReason(response.status)}`,
+        response.message,
+        response.headers
+      );
+      log.warn(
+        { clientIp, user: username, host, port, reason: decision.reason, status: decision.status },
+        'CONNECT destination rejected by policy'
+      );
+      finish(decision.status);
+      return;
+    }
+
+    if (clientClosed || clientSocket.destroyed) {
+      finish(499);
+      return;
+    }
+
+    try {
+      upstream = await connectToAddresses({
+        addresses: decision.addresses,
+        port,
+        timeoutMs: httpConfig.connectTimeoutMs,
+      });
+    } catch (err) {
+      endSocket(clientSocket, 'HTTP/1.1 502 Bad Gateway', 'Tunnel connection failed');
+      log.warn({ clientIp, user: username, host, port, err }, 'tunnel connection failed');
+      finish(502);
+      return;
+    }
+
+    if (clientClosed || clientSocket.destroyed) {
+      upstream.destroy();
+      finish(499);
+      return;
+    }
+
+    entryId = registry?.add({
+      protocol: 'connect',
+      user: username,
+      clientIp,
+      destHost: host,
+      destPort: port,
+      clientSocket,
+    });
+
+    responded = true;
+    clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    if (head && head.length) upstream.write(head);
+    upstream.pipe(clientSocket);
+    clientSocket.pipe(upstream);
 
     upstream.setTimeout(httpConfig.idleTimeoutMs, () => {
       upstream.destroy(new Error('tunnel idle timeout'));
     });
 
     upstream.on('error', (err) => {
-      clearTimeout(connectTimer);
       if (!responded) {
-        endSocket(clientSocket, 'HTTP/1.1 502 Bad Gateway');
-        log.warn({ clientIp, host, port, err }, 'tunnel connection failed');
+        endSocket(clientSocket, 'HTTP/1.1 502 Bad Gateway', 'Tunnel connection failed');
+        log.warn({ clientIp, user: username, host, port, err }, 'tunnel connection failed');
       } else {
         clientSocket.destroy();
       }
@@ -313,15 +561,7 @@ function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry, authent
     upstream.on('close', () => {
       if (!clientSocket.destroyed) clientSocket.destroy();
     });
-
-    clientSocket.on('error', () => upstream.destroy());
-
-    clientSocket.on('close', () => {
-      clearTimeout(connectTimer);
-      upstream.destroy();
-      finish(200);
-    });
-  });
+  }
 
   server.on('clientError', (err, socket) => {
     if (socket.writable) socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
@@ -367,6 +607,7 @@ function createHttpProxyServer({ config, logger = NOOP_LOGGER, registry, authent
     stop,
     address: () => server.address(),
     authorize: (req) => auth.authorize(req),
+    limits: () => limiter.snapshot(),
   };
 }
 

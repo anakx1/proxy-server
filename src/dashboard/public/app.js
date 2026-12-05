@@ -59,6 +59,13 @@ async function refreshStatus() {
     const parts = Object.entries(protocols).map(([name, count]) => `${name}: ${count}`);
     document.getElementById('proxy-protocols').textContent = parts.length ? parts.join(' · ') : 'idle';
 
+    const limits = proxy.limits || {};
+    const rejections = limits.rejections || {};
+    const rejected = Object.values(rejections).reduce((total, value) => total + Number(value || 0), 0);
+    setText('policy-rejections', String(rejected));
+    document.getElementById('policy-bans').textContent =
+      `${limits.banned ?? 0} banned · ${limits.active ?? 0} active`;
+
     setText('user-count', String(status.auth?.users ?? 0));
     document.getElementById('db-status').textContent = status.db?.ok ? 'database ready' : 'database error';
     document.getElementById('last-updated').textContent = `updated ${new Date(status.time).toLocaleTimeString()}`;

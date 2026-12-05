@@ -39,6 +39,24 @@ function envInt(env, name) {
   return Number(raw);
 }
 
+function envList(env, name) {
+  const raw = env[name];
+  if (raw === undefined) return undefined;
+  return raw
+    .split(',')
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+}
+
+function envPortList(env, name) {
+  const list = envList(env, name);
+  if (list === undefined) return undefined;
+  return list.map((entry) => {
+    if (!/^\d+$/.test(entry)) throw new ConfigError(`${name} must be a comma-separated port list`);
+    return Number(entry);
+  });
+}
+
 function setPath(target, keys, value) {
   if (value === undefined) return;
   let node = target;
@@ -81,6 +99,34 @@ function overridesFromEnv(env) {
   setPath(overrides, ['security', 'allowLan'], envBool(env, 'ALLOW_LAN'));
   setPath(overrides, ['security', 'allowOpenProxy'], envBool(env, 'ALLOW_OPEN_PROXY'));
 
+  setPath(overrides, ['policy', 'allowPrivate'], envBool(env, 'ALLOW_PRIVATE_DESTINATIONS'));
+  setPath(overrides, ['policy', 'allowLoopback'], envBool(env, 'ALLOW_LOOPBACK_DESTINATIONS'));
+  setPath(overrides, ['policy', 'allowLinkLocal'], envBool(env, 'ALLOW_LINK_LOCAL_DESTINATIONS'));
+  setPath(overrides, ['policy', 'allowedHosts'], envList(env, 'POLICY_ALLOWED_HOSTS'));
+  setPath(overrides, ['policy', 'blockedHosts'], envList(env, 'POLICY_BLOCKED_HOSTS'));
+  setPath(overrides, ['policy', 'allowedCidrs'], envList(env, 'POLICY_ALLOWED_CIDRS'));
+  setPath(overrides, ['policy', 'blockedCidrs'], envList(env, 'POLICY_BLOCKED_CIDRS'));
+  setPath(overrides, ['policy', 'allowedPorts'], envPortList(env, 'POLICY_ALLOWED_PORTS'));
+  setPath(overrides, ['policy', 'blockedPorts'], envPortList(env, 'POLICY_BLOCKED_PORTS'));
+  setPath(overrides, ['policy', 'dnsTimeoutMs'], envInt(env, 'POLICY_DNS_TIMEOUT_MS'));
+
+  setPath(overrides, ['limits', 'maxConnections'], envInt(env, 'MAX_CONNECTIONS'));
+  setPath(overrides, ['limits', 'maxConnectionsPerUser'], envInt(env, 'MAX_CONNECTIONS_PER_USER'));
+  setPath(overrides, ['limits', 'maxConnectionsPerIp'], envInt(env, 'MAX_CONNECTIONS_PER_IP'));
+  setPath(
+    overrides,
+    ['limits', 'maxRequestsPerMinutePerUser'],
+    envInt(env, 'MAX_REQUESTS_PER_MINUTE_PER_USER')
+  );
+  setPath(
+    overrides,
+    ['limits', 'maxRequestsPerMinutePerIp'],
+    envInt(env, 'MAX_REQUESTS_PER_MINUTE_PER_IP')
+  );
+  setPath(overrides, ['limits', 'violationThreshold'], envInt(env, 'BAN_AFTER_VIOLATIONS'));
+  setPath(overrides, ['limits', 'violationWindowMs'], envInt(env, 'BAN_WINDOW_MS'));
+  setPath(overrides, ['limits', 'banDurationMs'], envInt(env, 'BAN_DURATION_MS'));
+
   return overrides;
 }
 
@@ -97,10 +143,10 @@ function ensureDir(dir, mode = 0o700) {
  *   built-in defaults  <  config/default.json  <  environment variables
  * Relative paths are resolved against the project root.
  */
-function loadConfig({ env = process.env, ensureDirs = true } = {}) {
+function loadConfig({ env = process.env, ensureDirs = true, platform = false } = {}) {
   const fileConfig = readJsonFile(DEFAULT_CONFIG_FILE);
   const merged = deepMerge(fileConfig, overridesFromEnv(env));
-  const config = validateConfig(merged);
+  const config = validateConfig(merged, { platform });
 
   const resolved = {
     ...config,

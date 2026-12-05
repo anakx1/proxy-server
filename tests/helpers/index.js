@@ -58,8 +58,16 @@ async function waitFor(check, { timeout = 4000, interval = 25 } = {}) {
   throw lastError || new Error('waitFor timed out');
 }
 
-function testConfig({ http: httpOverrides, socks5, control, security, logging } = {}) {
-  return validateConfig({
+function testConfig({
+  http: httpOverrides,
+  socks5,
+  control,
+  security,
+  logging,
+  policy,
+  limits,
+} = {}) {
+  const input = {
     instanceName: 'test-instance',
     proxy: {
       http: {
@@ -77,7 +85,17 @@ function testConfig({ http: httpOverrides, socks5, control, security, logging } 
     database: { path: ':memory:' },
     logging: { level: 'silent', file: '', ...logging },
     security: { allowLan: false, allowOpenProxy: false, ...security },
-  });
+    // Tests use loopback origins and ephemeral ports; production defaults are
+    // deliberately stricter. Policy-specific tests override these values.
+    policy: {
+      allowPrivate: true,
+      allowLoopback: true,
+      allowLinkLocal: true,
+      ...policy,
+    },
+  };
+  if (limits !== undefined) input.limits = limits;
+  return validateConfig(input);
 }
 
 /** Send a request to the proxy using absolute-form request-target. */

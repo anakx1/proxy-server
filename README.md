@@ -1,12 +1,12 @@
 # Personal Proxy Management Platform
 
 A self-hosted proxy platform for Termux/Android (and any Node.js host), built in
-phases. Phase 0 was inspection and planning; **Phases 1 (foundation) and 2
-(identity) are complete**.
+phases. Phase 0 was inspection and planning; **Phases 1 (foundation), 2
+(identity) and 3 (destination policy) are complete**.
 
 The proxy runs inside a two-process architecture with a control plane, SQLite
-persistence, IPC, structured logging, per-user proxy tokens, admin sessions and
-a management dashboard.
+persistence, IPC, structured logging, per-user proxy tokens, admin sessions,
+destination validation/SSRF protection, connection limits and temporary bans.
 
 ## Status
 
@@ -14,17 +14,17 @@ a management dashboard.
 |---|---|---|
 | 0 | Inspection, threat model, architecture plan | ✅ done |
 | 1 | Foundation: config, DB/migrations, logging, process split, IPC, tests | ✅ done |
-| 2 | Users, per-user auth, admin sessions, management UI | ✅ **done** |
-| 3 | Destination policy: SSRF/private-IP/port rules, limits, bans | next |
-| 4 | SOCKS5 engine | planned |
+| 2 | Users, per-user auth, admin sessions, management UI | ✅ done |
+| 3 | Destination policy: SSRF/private-IP/port rules, limits, bans | ✅ **done** |
+| 4 | SOCKS5 engine | next |
 | 5 | Live monitoring and bandwidth | planned |
 | 6 | Dashboard UI | planned |
 | 7 | History, analytics, retention, backups | planned |
 | 8 | Security hardening, audit UI, dashboard TLS | planned |
 | 9 | Termux deployment (boot, wake lock, supervisor) | planned |
 
-Not implemented yet: SOCKS5, destination policy, analytics/history, dashboard
-TLS, and Termux boot integration. Do not assume otherwise.
+Not implemented yet: SOCKS5, analytics/history, dashboard TLS, and Termux boot
+integration. Do not assume otherwise.
 
 ## Architecture
 
@@ -59,7 +59,7 @@ flow and module responsibilities.
 ```bash
 cd ~/proxy-server
 npm install
-npm test          # 47 unit + integration tests
+npm test          # 78 unit + integration tests
 ```
 
 ## Run
@@ -128,6 +128,12 @@ In a client, set the proxy to `127.0.0.1:8080` and use the same username/token.
 Only the SHA-256 hash of each token is stored; the plaintext cannot be recovered.
 Rotating a token invalidates the old one immediately.
 
+By default the proxy only reaches public destinations. Private LAN ranges,
+loopback, link-local and cloud metadata addresses are rejected. To reach a LAN
+device, explicitly opt in with `ALLOW_PRIVATE_DESTINATIONS=true` (and
+`ALLOW_LOOPBACK_DESTINATIONS=true` for services on the phone itself). Read
+[Destination policy and limits](#destination-policy-and-limits) first.
+
 ## Configuration
 
 Precedence: built-in defaults → `config/default.json` → environment variables.
@@ -146,21 +152,80 @@ Unknown keys are rejected so typos fail loudly.
 | `LOG_LEVEL` | `info` | `fatal…trace` or `silent` |
 | `LOG_FILE` | *(empty)* | Also append JSON logs to a file |
 | `ALLOW_LAN` | `false` | Permit non-loopback proxy binding |
-| `ALLOW_OPEN_PROXY` | `false` | Explicitly allow LAN binding without the legacy auth gate (dangerous; the platform proxy still requires tokens) |
+| `ALLOW_OPEN_PROXY` | `false` | Explicitly allow legacy LAN binding without the auth gate (dangerous; the platform proxy still requires tokens) |
+| `ALLOW_PRIVATE_DESTINATIONS` | `false` | Allow RFC1918/ULA/CGNAT destinations |
+| `ALLOW_LOOPBACK_DESTINATIONS` | `false` | Allow loopback destinations (127/8, ::1) |
+| `ALLOW_LINK_LOCAL_DESTINATIONS` | `false` | Allow link-local destinations (169.254/16, fe80::/10) |
+| `POLICY_ALLOWED_HOSTS` | *(empty)* | Comma-separated host allowlist (`example.com`, `*.example.com`, `.example.com`) |
+| `POLICY_BLOCKED_HOSTS` | *(empty)* | Comma-separated host denylist; wins over the allowlist |
+| `POLICY_ALLOWED_CIDRS` | *(empty)* | Comma-separated destination CIDR allowlist |
+| `POLICY_BLOCKED_CIDRS` | *(empty)* | Comma-separated destination CIDR denylist; wins over the allowlist |
+| `POLICY_ALLOWED_PORTS` | *(empty)* | If set, only these destination ports are allowed |
+| `POLICY_BLOCKED_PORTS` | `22,23,25,135,139,445,3389` | Destination ports that are always rejected |
+| `POLICY_DNS_TIMEOUT_MS` | `5000` | DNS resolution timeout before returning `502` |
+| `MAX_CONNECTIONS` | `200` | Global concurrent request/tunnel limit |
+| `MAX_CONNECTIONS_PER_USER` | `20` | Concurrent limit per proxy user |
+| `MAX_CONNECTIONS_PER_IP` | `50` | Concurrent limit per client IP |
+| `MAX_REQUESTS_PER_MINUTE_PER_USER` | `300` | Request/tunnel rate per user (`0` disables) |
+| `MAX_REQUESTS_PER_MINUTE_PER_IP` | `600` | Request/tunnel rate per client IP (`0` disables) |
+| `BAN_AFTER_VIOLATIONS` | `10` | Policy/rate violations before a temporary ban |
+| `BAN_WINDOW_MS` | `60000` | Sliding window for counting violations |
+| `BAN_DURATION_MS` | `900000` | Temporary ban duration (15 minutes) |
 
 ### Startup safety guards
 
 The process **refuses to start** when:
 
 - the proxy binds a non-loopback address without `ALLOW_LAN=true`;
-- LAN binding has no `PROXY_AUTH` (unless `ALLOW_OPEN_PROXY=true`) — this is a
-  legacy gate; the platform proxy still enforces per-user tokens and does not
-  accept `PROXY_AUTH` itself;
+- the **legacy** `node server.js` entrypoint binds the LAN without `PROXY_AUTH`
+  (unless `ALLOW_OPEN_PROXY=true`); the platform `proxyd` may bind the LAN with
+  `ALLOW_LAN=true` because it always requires per-user tokens;
 - the dashboard binds anything other than loopback (remote dashboard access and
   TLS are Phase 8);
 - SOCKS5 is enabled on a non-loopback address (no SOCKS5 auth yet).
 
 This is deliberate: an accidentally open proxy is worse than a failed start.
+
+## Destination policy and limits
+
+Every authenticated request is checked before the proxy connects:
+
+1. **Limiter** — temporary ban, per-IP/user request rate, global/per-user/per-IP
+   concurrency. Rejections use `429` (rate), `503` (capacity) or `403` (ban).
+2. **Host/port policy** — blocked hosts, optional host allowlist, allowed/blocked
+   ports. `blockedHosts` and `blockedPorts` win over allowlists.
+3. **DNS resolution** — every resolved A/AAAA address is checked. A hostname is
+   rejected if **any** address is disallowed, which prevents mixed-record DNS
+   rebinding. DNS failures return `502`.
+4. **Address policy** — private (RFC1918/ULA/CGNAT), loopback, link-local,
+   multicast, unspecified, documentation/reserved and cloud metadata ranges are
+   denied by default. Metadata endpoints (`169.254.169.254`, `100.100.100.200`,
+   `fd00:ec2::254`, …) remain denied even when private/link-local access is
+   enabled. Optional CIDR allow/block lists are applied too.
+5. **Pinned connect** — HTTP requests use a custom `lookup` that returns only the
+   validated address; CONNECT tries only validated addresses. The hostname is
+   never re-resolved between validation and connection.
+
+Repeated policy or rate-limit violations temporarily ban the client IP and proxy
+user in memory (`BAN_AFTER_VIOLATIONS` within `BAN_WINDOW_MS`, for
+`BAN_DURATION_MS`). Bans reset on `proxyd` restart; durable history/audit is
+planned for later phases. Limits and rejection counters are visible in
+`GET /api/status` and on the dashboard.
+
+For a home LAN, a minimal opt-in is:
+
+```bash
+ALLOW_PRIVATE_DESTINATIONS=true npm run start:platform
+```
+
+To allow only one LAN service, enable private destinations but narrow the
+host/CIDR allowlists (CIDR lists restrict access; they do not grant a category
+by themselves):
+
+```bash
+ALLOW_PRIVATE_DESTINATIONS=true POLICY_ALLOWED_HOSTS=nas.home \
+  POLICY_ALLOWED_CIDRS=192.168.1.50/32 npm run start:platform
+```
 
 ## Authentication model
 
@@ -190,7 +255,7 @@ and remote-access hardening phase.
 | `POST /api/auth/login` | public, throttled | Start an admin session |
 | `GET /api/auth/session` | admin | Current admin + CSRF token |
 | `POST /api/auth/logout` | admin + CSRF | Revoke the session |
-| `GET /api/status` | admin | Version, DB/auth state, proxy connection state |
+| `GET /api/status` | admin | Version, DB/auth state, proxy connection state, limits/rejections |
 | `GET /api/users` | admin | List proxy users (never token hashes) |
 | `POST /api/users` | admin + CSRF | Create a user; returns the token once |
 | `PATCH /api/users/:id` | admin + CSRF | Enable/disable or change the note |
@@ -213,7 +278,10 @@ and remote-access hardening phase.
 - setup-token lifecycle (single use, expiry, hash-only storage);
 - login throttling;
 - admin setup/login/logout, session cookies, CSRF enforcement, user CRUD and audit;
-- IPC token auth, auth-state push and proxy snapshots.
+- IPC token auth, auth-state push and proxy snapshots;
+- destination host/port/CIDR policy, private/loopback/link-local/metadata ranges,
+  DNS-rebinding rejection and DNS failure handling;
+- per-IP/user rate limits, connection capacity, temporary bans and snapshots.
 
 ## Termux notes
 
@@ -229,12 +297,13 @@ and remote-access hardening phase.
 ```
 server.js                 legacy-compatible entrypoint
 src/index.js              proxyd | controld | supervisor | migrate | status
-src/proxy/                HTTP/CONNECT engine, registry, parser
+src/proxy/                HTTP/CONNECT engine, registry, parser, policy, limits, DNS pinning
 src/auth/                 proxy tokens, scrypt, sessions, CSRF, setup, throttle
 src/control/              Express control plane, API routes, unix-socket IPC
 src/db/                   node:sqlite connection, migrations, backup, repositories
 src/config/               config loader
 src/logging/              pino logger with redaction
+src/shared/               config schema, IP/CIDR helpers, constants, errors
 src/dashboard/public/     login, setup and management UI
 scripts/                  supervisor, start/stop
 tests/                    unit + integration tests
@@ -242,9 +311,10 @@ tests/                    unit + integration tests
 
 ## Roadmap
 
-Phase 3 adds destination validation (SSRF/private-IP/port policy), connection
-limits and bans. SOCKS5 follows in Phase 4, then monitoring, the full dashboard,
-analytics, hardening/TLS and Termux deployment.
+Phase 3 is complete: destination validation (SSRF/private-IP/port policy),
+DNS-pinned connects, connection/request limits and temporary bans. SOCKS5 follows
+in Phase 4, then monitoring, the full dashboard, analytics, hardening/TLS and
+Termux deployment.
 
 ## License
 

@@ -29,5 +29,27 @@
   "security": {
     "allowLan": false,
     "allowOpenProxy": false
+  },
+  "policy": {
+    "allowPrivate": false,
+    "allowLoopback": false,
+    "allowLinkLocal": false,
+    "allowedHosts": [],
+    "blockedHosts": [],
+    "allowedCidrs": [],
+    "blockedCidrs": [],
+    "allowedPorts": [],
+    "blockedPorts": [22, 23, 25, 135, 139, 445, 3389],
+    "dnsTimeoutMs": 5000
+  },
+  "limits": {
+    "maxConnections": 200,
+    "maxConnectionsPerUser": 20,
+    "maxConnectionsPerIp": 50,
+    "maxRequestsPerMinutePerUser": 300,
+    "maxRequestsPerMinutePerIp": 600,
+    "violationThreshold": 10,
+    "violationWindowMs": 60000,
+    "banDurationMs": 900000
   }
 }

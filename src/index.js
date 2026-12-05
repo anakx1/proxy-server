@@ -20,6 +20,8 @@ const { openDatabase, closeDatabase, migrate } = require('./db/connection');
 const { ensureInstanceId } = require('./db/repositories/meta');
 const { ConnectionRegistry } = require('./proxy/registry');
 const { createHttpProxyServer } = require('./proxy/http-legacy');
+const { DestinationPolicy } = require('./proxy/policy');
+const { ProxyLimits } = require('./proxy/limits');
 const { ControlIpcServer, ProxyIpcClient } = require('./control/ipc');
 const { createControlServer } = require('./control/server');
 const { ProxyAuthState } = require('./auth/proxy-auth');
@@ -48,18 +50,39 @@ function installShutdown(handler) {
 }
 
 async function runProxyd() {
-  const config = loadConfig();
+  const config = loadConfig({ platform: true });
   const logger = createLogger(config);
 
   logger.info({ version: VERSION, phase: PHASE, pid: process.pid }, 'starting proxyd');
 
   const registry = new ConnectionRegistry();
   const auth = new ProxyAuthState({ logger });
-  const proxy = createHttpProxyServer({ config, logger, registry, authenticator: auth });
+  const policy = new DestinationPolicy({ policy: config.policy, logger });
+  const limits = new ProxyLimits({ config: config.limits, logger });
+  const proxy = createHttpProxyServer({
+    config,
+    logger,
+    registry,
+    authenticator: auth,
+    policy,
+    limits,
+  });
   const address = await proxy.start();
   logger.info(
     { host: address.address, port: address.port, auth: 'per-user tokens' },
     'http proxy listening'
+  );
+  logger.info(
+    {
+      allowPrivate: config.policy.allowPrivate,
+      allowLoopback: config.policy.allowLoopback,
+      allowLinkLocal: config.policy.allowLinkLocal,
+      blockedPorts: config.policy.blockedPorts,
+      maxConnections: config.limits.maxConnections,
+      maxConnectionsPerUser: config.limits.maxConnectionsPerUser,
+      maxConnectionsPerIp: config.limits.maxConnectionsPerIp,
+    },
+    'destination policy and limits active'
   );
   logger.info('waiting for auth state from controld; requests are denied until users are loaded');
 
@@ -77,6 +100,7 @@ async function runProxyd() {
     logger,
     getSnapshot: () => ({
       registry: registry.snapshot({ limit: 100 }),
+      limits: limits.snapshot(),
       health: {
         pid: process.pid,
         rssBytes: process.memoryUsage().rss,
@@ -116,7 +140,7 @@ async function runProxyd() {
 }
 
 async function runControld() {
-  const config = loadConfig();
+  const config = loadConfig({ platform: true });
   const logger = createLogger(config);
 
   logger.info({ version: VERSION, phase: PHASE, pid: process.pid }, 'starting controld');
@@ -199,7 +223,7 @@ async function runControld() {
 }
 
 async function runMigrate() {
-  const config = loadConfig();
+  const config = loadConfig({ platform: true });
   const logger = createLogger(config);
   const db = openDatabase(config.database.path, { logger });
   try {
@@ -212,7 +236,7 @@ async function runMigrate() {
 }
 
 async function runStatus() {
-  const config = loadConfig({ ensureDirs: false });
+  const config = loadConfig({ ensureDirs: false, platform: true });
   let host = config.control.bindHost;
   if (host === '0.0.0.0') host = '127.0.0.1';
   if (host === '::') host = '::1';

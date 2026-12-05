@@ -2,6 +2,7 @@
 
 const { ConfigError } = require('./errors');
 const { isLoopbackHost } = require('./constants');
+const { isValidCidr } = require('./ip');
 
 const LOG_LEVELS = new Set(['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent']);
 
@@ -37,6 +38,28 @@ const DEFAULTS = Object.freeze({
     allowLan: false,
     allowOpenProxy: false,
   },
+  policy: {
+    allowPrivate: false,
+    allowLoopback: false,
+    allowLinkLocal: false,
+    allowedHosts: [],
+    blockedHosts: [],
+    allowedCidrs: [],
+    blockedCidrs: [],
+    allowedPorts: [],
+    blockedPorts: [22, 23, 25, 135, 139, 445, 3389],
+    dnsTimeoutMs: 5000,
+  },
+  limits: {
+    maxConnections: 200,
+    maxConnectionsPerUser: 20,
+    maxConnectionsPerIp: 50,
+    maxRequestsPerMinutePerUser: 300,
+    maxRequestsPerMinutePerIp: 600,
+    violationThreshold: 10,
+    violationWindowMs: 60_000,
+    banDurationMs: 15 * 60_000,
+  },
 });
 
 function isPlainObject(value) {
@@ -47,6 +70,7 @@ function deepMerge(base, override) {
   if (!isPlainObject(base) || !isPlainObject(override)) return override;
   const out = { ...base };
   for (const [key, value] of Object.entries(override)) {
+    if (value === undefined) continue;
     out[key] = isPlainObject(value) && isPlainObject(base[key]) ? deepMerge(base[key], value) : value;
   }
   return out;
@@ -94,11 +118,42 @@ function expectHost(value, label) {
   return value;
 }
 
+function expectStringArray(value, label) {
+  if (!Array.isArray(value)) fail(`${label} must be an array`);
+  return value.map((entry, index) => expectString(entry, `${label}[${index}]`).trim());
+}
+
+function expectHostPatternArray(value, label) {
+  const patterns = expectStringArray(value, label);
+  for (const [index, pattern] of patterns.entries()) {
+    if (pattern.length > 253) fail(`${label}[${index}] must be at most 253 characters`);
+    if (/[\s/\\]/.test(pattern)) {
+      fail(`${label}[${index}] must be a hostname pattern without whitespace, slash or backslash`);
+    }
+  }
+  return patterns;
+}
+
+function expectCidrArray(value, label) {
+  const cidrs = expectStringArray(value, label);
+  for (const [index, cidr] of cidrs.entries()) {
+    if (!isValidCidr(cidr)) fail(`${label}[${index}] must be a valid IPv4 or IPv6 CIDR`);
+  }
+  return cidrs;
+}
+
+function expectDestinationPortArray(value, label) {
+  if (!Array.isArray(value)) fail(`${label} must be an array`);
+  return value.map((entry, index) =>
+    expectInteger(entry, `${label}[${index}]`, { min: 1, max: 65535 })
+  );
+}
+
 /**
  * Validate a full or partial config object and return a frozen, normalized copy.
  * Unknown keys are rejected so typos fail loudly instead of being ignored.
  */
-function validateConfig(input = {}) {
+function validateConfig(input = {}, { platform = false } = {}) {
   expectObject(input, 'config');
   expectKnownKeys(input, Object.keys(DEFAULTS), 'config');
 
@@ -126,6 +181,40 @@ function validateConfig(input = {}) {
 
   const secCfg = expectObject(merged.security, 'security');
   expectKnownKeys(secCfg, ['allowLan', 'allowOpenProxy'], 'security');
+
+  const policyCfg = expectObject(merged.policy, 'policy');
+  expectKnownKeys(
+    policyCfg,
+    [
+      'allowPrivate',
+      'allowLoopback',
+      'allowLinkLocal',
+      'allowedHosts',
+      'blockedHosts',
+      'allowedCidrs',
+      'blockedCidrs',
+      'allowedPorts',
+      'blockedPorts',
+      'dnsTimeoutMs',
+    ],
+    'policy'
+  );
+
+  const limitsCfg = expectObject(merged.limits, 'limits');
+  expectKnownKeys(
+    limitsCfg,
+    [
+      'maxConnections',
+      'maxConnectionsPerUser',
+      'maxConnectionsPerIp',
+      'maxRequestsPerMinutePerUser',
+      'maxRequestsPerMinutePerIp',
+      'violationThreshold',
+      'violationWindowMs',
+      'banDurationMs',
+    ],
+    'limits'
+  );
 
   const config = {
     instanceName: expectString(merged.instanceName, 'instanceName'),
@@ -165,6 +254,61 @@ function validateConfig(input = {}) {
       allowLan: expectBoolean(secCfg.allowLan, 'security.allowLan'),
       allowOpenProxy: expectBoolean(secCfg.allowOpenProxy, 'security.allowOpenProxy'),
     },
+    policy: {
+      allowPrivate: expectBoolean(policyCfg.allowPrivate, 'policy.allowPrivate'),
+      allowLoopback: expectBoolean(policyCfg.allowLoopback, 'policy.allowLoopback'),
+      allowLinkLocal: expectBoolean(policyCfg.allowLinkLocal, 'policy.allowLinkLocal'),
+      allowedHosts: expectHostPatternArray(policyCfg.allowedHosts, 'policy.allowedHosts'),
+      blockedHosts: expectHostPatternArray(policyCfg.blockedHosts, 'policy.blockedHosts'),
+      allowedCidrs: expectCidrArray(policyCfg.allowedCidrs, 'policy.allowedCidrs'),
+      blockedCidrs: expectCidrArray(policyCfg.blockedCidrs, 'policy.blockedCidrs'),
+      allowedPorts: expectDestinationPortArray(policyCfg.allowedPorts, 'policy.allowedPorts'),
+      blockedPorts: expectDestinationPortArray(policyCfg.blockedPorts, 'policy.blockedPorts'),
+      dnsTimeoutMs: expectInteger(policyCfg.dnsTimeoutMs, 'policy.dnsTimeoutMs', {
+        min: 100,
+        max: 30_000,
+      }),
+    },
+    limits: {
+      maxConnections: expectInteger(limitsCfg.maxConnections, 'limits.maxConnections', {
+        min: 1,
+        max: 10_000,
+      }),
+      maxConnectionsPerUser: expectInteger(
+        limitsCfg.maxConnectionsPerUser,
+        'limits.maxConnectionsPerUser',
+        { min: 1, max: 1000 }
+      ),
+      maxConnectionsPerIp: expectInteger(
+        limitsCfg.maxConnectionsPerIp,
+        'limits.maxConnectionsPerIp',
+        { min: 1, max: 5000 }
+      ),
+      maxRequestsPerMinutePerUser: expectInteger(
+        limitsCfg.maxRequestsPerMinutePerUser,
+        'limits.maxRequestsPerMinutePerUser',
+        { min: 0, max: 100_000 }
+      ),
+      maxRequestsPerMinutePerIp: expectInteger(
+        limitsCfg.maxRequestsPerMinutePerIp,
+        'limits.maxRequestsPerMinutePerIp',
+        { min: 0, max: 100_000 }
+      ),
+      violationThreshold: expectInteger(
+        limitsCfg.violationThreshold,
+        'limits.violationThreshold',
+        { min: 1, max: 1000 }
+      ),
+      violationWindowMs: expectInteger(
+        limitsCfg.violationWindowMs,
+        'limits.violationWindowMs',
+        { min: 1000, max: 3_600_000 }
+      ),
+      banDurationMs: expectInteger(limitsCfg.banDurationMs, 'limits.banDurationMs', {
+        min: 1000,
+        max: 86_400_000,
+      }),
+    },
   };
 
   if (!LOG_LEVELS.has(config.logging.level)) {
@@ -182,11 +326,12 @@ function validateConfig(input = {}) {
           'Set ALLOW_LAN=true only if you understand the risk.'
       );
     }
-    if (!config.proxy.http.legacyAuth && !config.security.allowOpenProxy) {
+    if (!config.proxy.http.legacyAuth && !config.security.allowOpenProxy && !platform) {
       fail(
-        'refusing to expose the proxy on the LAN without a legacy auth gate. ' +
-          'The platform proxy always requires per-user tokens, but LAN exposure is deferred ' +
-          'until Phase 3; set PROXY_AUTH=user:pass (or ALLOW_OPEN_PROXY=true if you really mean it).'
+        'refusing to expose the proxy on the LAN without an auth gate. ' +
+          'Set PROXY_AUTH=user:pass for the legacy server.js entrypoint, or use the ' +
+          'platform proxyd, which always requires per-user tokens. ' +
+          'Set ALLOW_OPEN_PROXY=true only if you really mean it.'
       );
     }
   }

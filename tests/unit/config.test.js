@@ -52,7 +52,7 @@ test('refuses LAN binding without a legacy auth gate', () => {
         proxy: { http: { bindHost: '0.0.0.0' } },
         security: { allowLan: true },
       }),
-    /without a legacy auth gate/
+    /without an auth gate/
   );
 });
 
@@ -62,6 +62,18 @@ test('allows LAN binding only with explicit opt-in and auth', () => {
     security: { allowLan: true },
   });
   assert.equal(config.proxy.http.bindHost, '0.0.0.0');
+});
+
+test('platform proxyd can expose LAN because it always requires per-user tokens', () => {
+  const config = validateConfig(
+    {
+      proxy: { http: { bindHost: '0.0.0.0', legacyAuth: '' } },
+      security: { allowLan: true },
+    },
+    { platform: true }
+  );
+  assert.equal(config.proxy.http.bindHost, '0.0.0.0');
+  assert.equal(config.proxy.http.legacyAuth, '');
 });
 
 test('open-proxy override is explicit', () => {
@@ -83,4 +95,68 @@ test('resolves relative database and log paths against the project root', () => 
   const config = loadConfig({ env: { DB_PATH: 'data/custom.db' }, ensureDirs: false });
   assert.match(config.database.path, /\/data\/custom\.db$/);
   assert.equal(config.logging.file, '');
+});
+
+test('destination policy defaults to denying private and special destinations', () => {
+  const config = loadConfig({ env: {}, ensureDirs: false });
+  assert.equal(config.policy.allowPrivate, false);
+  assert.equal(config.policy.allowLoopback, false);
+  assert.equal(config.policy.allowLinkLocal, false);
+  assert.deepEqual(config.policy.blockedPorts, [22, 23, 25, 135, 139, 445, 3389]);
+  assert.equal(config.limits.maxConnections, 200);
+  assert.equal(config.limits.maxConnectionsPerUser, 20);
+});
+
+test('environment variables override destination policy and limits', () => {
+  const config = loadConfig({
+    env: {
+      ALLOW_PRIVATE_DESTINATIONS: 'true',
+      ALLOW_LOOPBACK_DESTINATIONS: '1',
+      POLICY_BLOCKED_PORTS: '22,25',
+      POLICY_ALLOWED_HOSTS: '*.example.com,api.example.net',
+      POLICY_BLOCKED_CIDRS: '203.0.113.0/24',
+      MAX_CONNECTIONS: '50',
+      MAX_CONNECTIONS_PER_USER: '5',
+      BAN_AFTER_VIOLATIONS: '4',
+      BAN_DURATION_MS: '60000',
+    },
+    ensureDirs: false,
+  });
+
+  assert.equal(config.policy.allowPrivate, true);
+  assert.equal(config.policy.allowLoopback, true);
+  assert.deepEqual(config.policy.blockedPorts, [22, 25]);
+  assert.deepEqual(config.policy.allowedHosts, ['*.example.com', 'api.example.net']);
+  assert.deepEqual(config.policy.blockedCidrs, ['203.0.113.0/24']);
+  assert.equal(config.limits.maxConnections, 50);
+  assert.equal(config.limits.maxConnectionsPerUser, 5);
+  assert.equal(config.limits.violationThreshold, 4);
+  assert.equal(config.limits.banDurationMs, 60_000);
+});
+
+test('rejects malformed destination policy and limit values', () => {
+  assert.throws(
+    () => validateConfig({ policy: { allowedCidrs: ['not-a-cidr'] } }),
+    /valid IPv4 or IPv6 CIDR/
+  );
+  assert.throws(
+    () => validateConfig({ policy: { allowedHosts: ['bad host'] } }),
+    /must be a hostname pattern/
+  );
+  assert.throws(
+    () => validateConfig({ policy: { allowedPorts: [0] } }),
+    /policy\.allowedPorts\[0\]/
+  );
+  assert.throws(
+    () => validateConfig({ policy: { nope: true } }),
+    /unknown configuration key: policy\.nope/
+  );
+  assert.throws(
+    () => validateConfig({ limits: { maxConnections: 0 } }),
+    /limits\.maxConnections/
+  );
+  assert.throws(
+    () => validateConfig({ limits: { maxRequestsPerMinutePerIp: -1 } }),
+    /limits\.maxRequestsPerMinutePerIp/
+  );
 });

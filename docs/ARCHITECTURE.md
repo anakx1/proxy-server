@@ -12,8 +12,8 @@ Termux (no root)
 ```
 
 `controld` is the **only** process that opens the database. `proxyd` keeps a
-config snapshot and the current auth snapshot in memory, serves traffic, and
-publishes live state over IPC.
+config snapshot, the current auth snapshot, destination policy state and live
+limiter/bans in memory, serves traffic, and publishes live state over IPC.
 
 This split exists because `node:sqlite` is synchronous: a database query inside
 the proxy process would block every tunnel. It also means the dashboard can be
@@ -37,7 +37,8 @@ Newline-delimited JSON over `run/control.sock`.
   as the first message: `{"type":"auth","token":"…"}`. Wrong tokens are dropped.
 - `proxyd` → `controld`:
   - `hello` (pid, start time) once after authentication;
-  - `snapshot` every second: registry counts, connection entries, health;
+  - `snapshot` every second: registry counts, connection entries, limiter
+    active/banned/rejection counters, health;
   - `result` responses to commands.
 - `controld` → `proxyd`:
   - `welcome`;
@@ -75,6 +76,42 @@ it to create the first administrator. There are no default credentials.
 
 The dashboard remains loopback-only until the TLS/remote-access phase.
 
+## Destination policy and limits
+
+`proxyd` enforces policy after authentication and before opening an upstream
+connection. The order matters:
+
+1. `ProxyLimits.begin()` checks temporary bans, per-IP and per-user request
+   rates, then global/per-user/per-IP active capacity. A successful request
+   holds a lease until the HTTP response or CONNECT tunnel closes.
+2. `DestinationPolicy.checkHost()` rejects blocked hosts, hosts outside an
+   optional allowlist, disallowed ports and blocked ports. Blocklists win over
+   allowlists.
+3. `DestinationPolicy.resolve()` resolves the hostname **once** with
+   `dns.lookup({all:true})`. Every A/AAAA result is validated. If any address is
+   disallowed, the whole hostname is rejected; this defeats mixed-record DNS
+   rebinding.
+4. Each address is checked against explicit CIDR lists and special ranges:
+   loopback, RFC1918/ULA/CGNAT, link-local, multicast, unspecified,
+   documentation/reserved, and cloud metadata. Metadata endpoints stay denied
+   even when private or link-local access is enabled. Private/loopback/
+   link-local access requires explicit config opt-ins.
+5. The validated address list is passed to `createPinnedLookup()` for plain HTTP
+   or `connectToAddresses()` for CONNECT. The hostname is never re-resolved
+   between validation and connect.
+
+Policy failures return `403`; DNS failures return `502`; limiter failures return
+`429` (rate), `503` (capacity) or `403` (ban). Policy and rate-limit violations
+increment per-IP/per-user counters; reaching `violationThreshold` inside
+`violationWindowMs` creates an in-memory ban for `banDurationMs`. Bans are
+intentionally not durable in Phase 3: `proxyd` has no database access, and a
+restart clears abuse state. Durable audit/history belongs to later phases.
+
+The limiter and policy are constructed in `src/index.js` for `proxyd` and
+injected into the engine; `server.js` gets defaults from the same config schema.
+The proxy snapshot sent over IPC includes active count, configured maxima, ban
+count and rejection counters, which the dashboard displays.
+
 ## Configuration
 
 Precedence: built-in defaults → `config/default.json` → environment variables.
@@ -84,12 +121,15 @@ keys fail) and returns a deep-frozen object.
 Safety guards run at startup:
 
 1. Non-loopback proxy bind requires `security.allowLan=true`.
-2. LAN bind requires `PROXY_AUTH` unless `security.allowOpenProxy=true`. This is
-   a legacy gate; the platform proxy ignores `PROXY_AUTH` and always requires
-   per-user tokens.
+2. The legacy `node server.js` entrypoint requires `PROXY_AUTH` (or an explicit
+   `security.allowOpenProxy=true`) before binding the LAN. The platform
+   `proxyd` is exempt from the legacy gate because it always requires per-user
+   tokens; `loadConfig({platform:true})` is used by platform roles.
 3. The control plane must stay on loopback; remote dashboard access and TLS are
    Phase 8.
 4. SOCKS5 must stay on loopback until its auth exists (Phase 4).
+5. Destination private/loopback/link-local access is denied by default; cloud
+   metadata and special/reserved ranges are always denied.
 
 ## Database
 
@@ -112,9 +152,13 @@ setup-token hash, CSRF secret and auth revision live in `app_meta`.
 | Path | Responsibility |
 |---|---|
 | `src/index.js` | Process dispatcher and lifecycle/signal handling |
-| `src/proxy/http-legacy.js` | HTTP forwarding, CONNECT tunnels, auth interface, timeouts |
+| `src/proxy/http-legacy.js` | HTTP forwarding, CONNECT tunnels, auth interface, policy/limiter integration, timeouts |
+| `src/proxy/policy.js` | Destination host/port/CIDR/special-range policy and DNS validation |
+| `src/proxy/limits.js` | Per-IP/user rates, connection capacity, violations and temporary bans |
+| `src/proxy/net-utils.js` | Pinned DNS lookup and validated-address CONNECT |
 | `src/proxy/parse.js` | Strict `host:port` parsing (crash-vector regression) |
 | `src/proxy/registry.js` | Live connection registry and byte deltas |
+| `src/shared/ip.js` | IP normalization, CIDR parsing/matching and address classification |
 | `src/auth/proxy-auth.js` | In-memory proxy token verifier fed by IPC |
 | `src/auth/passwords.js` | scrypt hash/verify/rehash policy |
 | `src/auth/sessions.js` | Admin session create/find/touch/revoke |
@@ -150,3 +194,16 @@ setup-token hash, CSRF secret and auth revision live in `app_meta`.
 - Legacy `PROXY_AUTH` still works only through `server.js`: ✅
 - Dashboard manages users and shows status/audit: ✅
 - Test suite green: ✅ 47/47
+
+## Phase 3 exit criteria
+
+- Destination host/port/CIDR policy enforced for HTTP and CONNECT: ✅
+- Private, loopback, link-local, metadata, multicast, unspecified and reserved
+  ranges denied by default with explicit opt-ins: ✅
+- DNS resolution validated once and connections pinned to validated addresses
+  (DNS-rebinding resistant): ✅
+- Global/per-user/per-IP connection limits and request rates: ✅
+- Repeated policy/rate violations create temporary in-memory bans: ✅
+- Rejections use `403`/`429`/`503`, DNS failures use `502`: ✅
+- Limits/bans visible in IPC snapshots, `/api/status` and dashboard: ✅
+- Test suite green: ✅ 78/78
