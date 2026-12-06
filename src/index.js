@@ -12,8 +12,16 @@
  */
 
 const path = require('node:path');
+const https = require('node:https');
 
-const { ROOT, VERSION, PHASE, MIGRATIONS_DIR, FILES } = require('./shared/constants');
+const {
+  ROOT,
+  VERSION,
+  PHASE,
+  MIGRATIONS_DIR,
+  FILES,
+  isLoopbackHost,
+} = require('./shared/constants');
 const { loadConfig } = require('./config/loader');
 const { createLogger } = require('./logging/logger');
 const { openDatabase, closeDatabase, migrate } = require('./db/connection');
@@ -261,19 +269,35 @@ async function runControld() {
       backupManager: backups,
     });
     const address = await control.start();
-    logger.info({ host: address.address, port: address.port }, 'control plane listening');
+    logger.info(
+      {
+        host: address.address,
+        port: address.port,
+        tls: config.control.tls.enabled,
+        remote: !isLoopbackHost(config.control.bindHost),
+      },
+      'control plane listening'
+    );
 
     if (setup) {
-      const displayHost = address.address === '0.0.0.0' ? '127.0.0.1' : address.address;
+      const scheme = config.control.tls.enabled ? 'https' : 'http';
+      let displayHost = address.address;
+      if (displayHost === '0.0.0.0') displayHost = '127.0.0.1';
+      if (displayHost === '::') displayHost = '::1';
       const hostForUrl = displayHost.includes(':') ? `[${displayHost}]` : displayHost;
       const expires = new Date(setup.expiresAt).toISOString();
       logger.warn({ expiresAt: expires }, 'no admin account exists: first-run setup required');
       console.log(
         `\n  First-run setup required.\n` +
-          `  Open:  http://${hostForUrl}:${address.port}/setup\n` +
+          `  Open:  ${scheme}://${hostForUrl}:${address.port}/setup\n` +
           `  Token: ${setup.token}\n` +
           `  Expires: ${expires}\n`
       );
+      if (!isLoopbackHost(config.control.bindHost)) {
+        console.log(
+          '  The dashboard is bound to a remote interface; open it from an allowed client.\n'
+        );
+      }
     } else {
       logger.info({ admins: countAdmins(db), users: countEnabledUsers(db) }, 'auth ready');
     }
@@ -335,15 +359,49 @@ async function runMigrate() {
   }
 }
 
+function fetchTlsHealth(url) {
+  return new Promise((resolve, reject) => {
+    const request = https.get(
+      url,
+      {
+        // The CLI commonly talks to a self-signed local certificate. It never
+        // sends credentials; it only reads the unauthenticated health probe.
+        rejectUnauthorized: false,
+        timeout: 3000,
+      },
+      (response) => {
+        const chunks = [];
+        response.on('data', (chunk) => chunks.push(chunk));
+        response.on('end', () => {
+          if (response.statusCode !== 200) {
+            reject(new Error(`health endpoint returned HTTP ${response.statusCode}`));
+            return;
+          }
+          try {
+            resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+          } catch (err) {
+            reject(new Error(`invalid health response: ${err.message}`));
+          }
+        });
+      }
+    );
+    request.on('timeout', () => request.destroy(new Error('health request timed out')));
+    request.on('error', reject);
+  });
+}
+
 async function runStatus() {
   const config = loadConfig({ ensureDirs: false, platform: true });
   let host = config.control.bindHost;
   if (host === '0.0.0.0') host = '127.0.0.1';
   if (host === '::') host = '::1';
   const hostForUrl = host.includes(':') ? `[${host}]` : host;
-  const url = `http://${hostForUrl}:${config.control.port}/healthz`;
+  const scheme = config.control.tls.enabled ? 'https' : 'http';
+  const url = `${scheme}://${hostForUrl}:${config.control.port}/healthz`;
 
-  const health = await fetch(url, { signal: AbortSignal.timeout(3000) }).then((res) => res.json());
+  const health = config.control.tls.enabled
+    ? await fetchTlsHealth(url)
+    : await fetch(url, { signal: AbortSignal.timeout(3000) }).then((res) => res.json());
 
   // The management API requires a session, so the CLI reads local counts
   // directly from the database and reports liveness separately.

@@ -3,13 +3,15 @@
 A self-hosted proxy platform for Termux/Android (and any Node.js host), built in
 phases. Phase 0 was inspection and planning; **Phases 1 (foundation), 2
 (identity), 3 (destination policy), 4 (SOCKS5), 5 (live monitoring), 6
-(dashboard UI) and 7 (history, analytics, retention, backups) are complete**.
+(dashboard UI), 7 (history, analytics, retention, backups) and 8 (security
+hardening, dashboard TLS, remote access) are complete**.
 
 The proxy runs inside a two-process architecture with a control plane, SQLite
 persistence, IPC, structured logging, per-user proxy tokens, admin sessions,
 HTTP/HTTPS and SOCKS5 engines, destination validation/SSRF protection,
 connection limits, temporary bans, live and durable traffic analytics,
-scheduled online backups and a full operations dashboard.
+scheduled online backups, optional dashboard TLS with loopback-safe remote
+access controls and a full operations dashboard.
 
 ## Status
 
@@ -23,12 +25,11 @@ scheduled online backups and a full operations dashboard.
 | 5 | Live monitoring and bandwidth | ✅ **done** |
 | 6 | Dashboard UI | ✅ **done** |
 | 7 | History, analytics, retention, backups | ✅ **done** |
-| 8 | Security hardening, dashboard TLS, remote access | next |
-| 9 | Termux deployment (boot, wake lock, supervisor) | planned |
+| 8 | Security hardening, dashboard TLS, remote access | ✅ **done** |
+| 9 | Termux deployment (boot, wake lock, supervisor) | next |
 
-Not implemented yet: dashboard TLS and Termux boot integration. SOCKS5 supports
-TCP CONNECT only; BIND and UDP ASSOCIATE are not implemented. Do not assume
-otherwise.
+Not implemented yet: Termux boot integration. SOCKS5 supports TCP CONNECT only;
+BIND and UDP ASSOCIATE are not implemented. Do not assume otherwise.
 
 ## Architecture
 
@@ -56,6 +57,7 @@ flow and module responsibilities.
 
 - **Node.js >= 24** (`node:sqlite`, `node:test`, built-in fetch).
 - No native compilation: `express`, `helmet` and `pino` are pure JavaScript.
+  The optional self-signed certificate generator uses only `node:crypto`.
 - Termux/Android is supported; ports must be **>= 1024** without root.
 
 ## Install and test
@@ -63,7 +65,7 @@ flow and module responsibilities.
 ```bash
 cd ~/proxy-server
 npm install
-npm test          # 103 unit + integration tests
+npm test          # 115 unit + integration tests
 ```
 
 ## Run
@@ -97,7 +99,7 @@ scripts/stop.sh
 | Service | Default address |
 |---|---|
 | HTTP/HTTPS proxy | `127.0.0.1:8080` |
-| Dashboard / API | `127.0.0.1:8081` |
+| Dashboard / API | `127.0.0.1:8081` (HTTP by default; optional HTTPS) |
 | SOCKS5 | `127.0.0.1:1080` (disabled by default) |
 
 ### First run
@@ -119,6 +121,67 @@ the control plane restarts.
 
 Then sign in at <http://127.0.0.1:8081/> and create a **proxy user**. The access
 token is shown exactly once; give it to the device that will use the proxy.
+
+If dashboard TLS is enabled, the setup URL and browser URL use `https://`
+instead.
+
+### Dashboard TLS and remote access
+
+Loopback HTTP remains the default. Remote dashboard access is opt-in and has two
+hard requirements: dashboard TLS and an explicit `ALLOW_REMOTE_CONTROL=true`.
+The process refuses to start on a non-loopback `CONTROL_HOST` without both.
+
+Generate a self-signed certificate with the built-in, dependency-free generator
+(add the LAN hostname and address clients will use):
+
+```bash
+npm run tls:init -- --host phone.local --ip 192.168.1.42 --days 365
+```
+
+This writes `data/tls/server.crt` and `data/tls/server.key` (directory `0700`,
+private key `0600`). Then start with TLS enabled:
+
+```bash
+CONTROL_TLS_ENABLED=true \
+CONTROL_TLS_CERT=data/tls/server.crt \
+CONTROL_TLS_KEY=data/tls/server.key \
+npm run start:platform
+```
+
+To accept dashboard connections from the LAN, add the remote opt-in and,
+recommended, a source-CIDR allowlist:
+
+```bash
+CONTROL_TLS_ENABLED=true \
+CONTROL_TLS_CERT=data/tls/server.crt \
+CONTROL_TLS_KEY=data/tls/server.key \
+ALLOW_REMOTE_CONTROL=true \
+CONTROL_HOST=0.0.0.0 \
+CONTROL_ALLOWED_CIDRS=192.168.1.0/24 \
+npm run start:platform
+```
+
+Open `https://<phone-address>:8081/` and trust the generated certificate on the
+admin device. The certificate must have a SAN matching the hostname or IP you
+use; regenerate it if the phone's LAN address changes. A CA-issued certificate
+can be supplied instead through `CONTROL_TLS_CERT` / `CONTROL_TLS_KEY`.
+
+TLS hardening enabled by this mode:
+
+- TLS 1.2 is the minimum version; the private key must be readable by the
+  service and is expected to be mode `0600` (a warning is logged otherwise);
+- HSTS and CSP `upgrade-insecure-requests` are sent only on HTTPS;
+- session cookies gain `Secure` automatically on HTTPS;
+- dashboard HTML is served `Cache-Control: no-store`, with `noindex` headers;
+- `CONTROL_ALLOWED_CIDRS` limits remote clients; loopback is always allowed.
+  An empty list allows any client that reaches the TLS listener, so use a CIDR
+  list whenever the phone is on a shared or untrusted network;
+- set `CONTROL_TRUST_PROXY=true` only when a trusted reverse proxy connects over
+  loopback and sends `X-Forwarded-*`; otherwise leave it off. Direct remote peers
+  are never trusted for forwarded client addresses.
+
+`npm run status` probes the local HTTPS health endpoint even when the certificate
+is self-signed. It never sends a session cookie or admin credential.
 
 ### Use the proxy
 
@@ -168,7 +231,13 @@ Unknown keys are rejected so typos fail loudly.
 | `SOCKS5_CONNECT_TIMEOUT_MS` | `10000` | SOCKS5 upstream connect timeout |
 | `SOCKS5_HANDSHAKE_TIMEOUT_MS` | `10000` | SOCKS5 handshake/request inactivity timeout |
 | `CONTROL_PORT` | `8081` | Dashboard/API port |
-| `CONTROL_HOST` | `127.0.0.1` | Dashboard bind address (loopback only for now) |
+| `CONTROL_HOST` | `127.0.0.1` | Dashboard bind address; non-loopback also requires TLS and `ALLOW_REMOTE_CONTROL=true` |
+| `CONTROL_TRUST_PROXY` | `false` | Trust a loopback reverse proxy for `X-Forwarded-For`/proto (enable only behind a trusted proxy) |
+| `CONTROL_TLS_ENABLED` | `false` | Serve the dashboard/API over HTTPS |
+| `CONTROL_TLS_CERT` | *(empty)* | PEM certificate or chain file; required when TLS is enabled |
+| `CONTROL_TLS_KEY` | *(empty)* | PEM private key; required when TLS is enabled |
+| `ALLOW_REMOTE_CONTROL` | `false` | Explicitly permit a non-loopback dashboard bind (TLS required) |
+| `CONTROL_ALLOWED_CIDRS` | *(empty)* | Comma-separated client CIDRs allowed to reach a remote dashboard; empty means any reachable client |
 | `DB_PATH` | `data/proxy.db` | SQLite file |
 | `LOG_LEVEL` | `info` | `fatal…trace` or `silent` |
 | `LOG_FILE` | *(empty)* | Also append JSON logs to a file |
@@ -209,8 +278,9 @@ The process **refuses to start** when:
 - the **legacy** `node server.js` entrypoint binds the LAN without `PROXY_AUTH`
   (unless `ALLOW_OPEN_PROXY=true`); the platform `proxyd` may bind the LAN with
   `ALLOW_LAN=true` because it always requires per-user tokens;
-- the dashboard binds anything other than loopback (remote dashboard access and
-  TLS are Phase 8);
+- the dashboard binds anything other than loopback without both
+  `ALLOW_REMOTE_CONTROL=true` and `CONTROL_TLS_ENABLED=true` plus a certificate
+  and key; remote dashboard access is never plain HTTP;
 - SOCKS5 binds a non-loopback address without `ALLOW_LAN=true`, or outside the
   platform `proxyd`. The SOCKS5 engine always requires per-user username/password
   tokens; there is no legacy shared-auth or no-auth SOCKS5 mode.
@@ -265,8 +335,9 @@ ALLOW_PRIVATE_DESTINATIONS=true POLICY_ALLOWED_HOSTS=nas.home \
 
 ## Dashboard
 
-The dashboard is a dependency-free single-page UI served by `controld` on
-loopback. It has six hash-routed views:
+The dashboard is a dependency-free single-page UI served by `controld`. It is
+loopback-only by default and can be served over HTTPS for explicitly allowed
+remote access. It has six hash-routed views:
 
 - **Overview** — control-plane, HTTP and SOCKS5 health, database state, active
   connection/bandwidth totals, service endpoints, traffic mix and recent audit
@@ -286,8 +357,9 @@ visible. Analytics and backup lists refresh on view navigation and manual
 refresh; users and audit data refresh on load, manual refresh and after
 mutations. All data is fetched from the existing admin APIs; the UI never talks
 to the database or proxy directly, and monitoring never blocks a tunnel. The UI
-uses no external JavaScript, fonts or CSS, which keeps the loopback dashboard
-offline-friendly and compatible with the Helmet CSP.
+uses no external JavaScript, fonts or CSS, which keeps the dashboard
+offline-friendly and compatible with the Helmet CSP. The Overview view reports
+the current transport (loopback or remote, HTTP or TLS) from `/api/status`.
 
 ## Durable analytics and retention
 
@@ -327,8 +399,8 @@ checksum) to the `backups` table.
 
 Restoring is a manual operation: stop the platform, remove the current
 `proxy.db`, `proxy.db-wal` and `proxy.db-shm`, place the backup as
-`data/proxy.db`, and restart. Automated restore is intentionally not part of
-Phase 7.
+`data/proxy.db`, and restart. Automated restore remains intentionally out of
+scope; recovery is a deliberate operator action.
 
 ## Authentication model
 
@@ -341,12 +413,14 @@ Two separate credential systems:
   database access or slow password hashing. Disabling a user or rotating a token
   takes effect on the next request.
 - **Administrators** authenticate to the dashboard with a scrypt password. Login
-  creates a server-side session (HttpOnly, `SameSite=Strict`, 12 h absolute /
-  2 h idle) plus a per-session CSRF token required for mutations. Failed logins
-  are throttled per IP and username. Admin actions are written to `audit_log`.
+  creates a server-side session (HttpOnly, `SameSite=Strict`, `Secure` on HTTPS,
+  12 h absolute / 2 h idle) plus a per-session CSRF token required for mutations.
+  Failed logins are throttled per IP and username; activating a lockout writes a
+  durable `login_locked` audit event. Admin actions are written to `audit_log`.
 
-The dashboard is still loopback-only; do not expose it to the LAN until the TLS
-and remote-access hardening phase.
+The dashboard is loopback-only by default. Remote access requires HTTPS plus the
+explicit `ALLOW_REMOTE_CONTROL=true` opt-in described above; use
+`CONTROL_ALLOWED_CIDRS` to restrict which clients can reach it.
 
 ## HTTP API
 
@@ -358,7 +432,7 @@ and remote-access hardening phase.
 | `POST /api/auth/login` | public, throttled | Start an admin session |
 | `GET /api/auth/session` | admin | Current admin + CSRF token |
 | `POST /api/auth/logout` | admin + CSRF | Revoke the session |
-| `GET /api/status` | admin | Version, DB/auth state, proxy connection state, enabled engines, limits/rejections, bandwidth summary |
+| `GET /api/status` | admin | Version, DB/auth state, control transport/TLS state, proxy connection state, enabled engines, limits/rejections, bandwidth summary |
 | `GET /api/monitor` | admin | Live connections, per-protocol/user active bytes, aggregate totals and bandwidth rates/history |
 | `GET /api/users` | admin | List proxy users (never token hashes) |
 | `POST /api/users` | admin + CSRF | Create a user; returns the token once |
@@ -392,7 +466,7 @@ control-plane restarts until retention removes them.
 
 `npm test` runs with the built-in `node:test` runner:
 
-- config precedence, validation and security guards;
+- config precedence, validation and security guards, including TLS/remote opt-in;
 - log redaction (credentials, cookies, tokens);
 - host:port parser including the historical `CONNECT host:99999` crash vector;
 - migrations (idempotent, checksum drift detection, WAL);
@@ -401,7 +475,9 @@ control-plane restarts until retention removes them.
 - per-user proxy tokens: accept/reject, case handling, revocation, CONNECT auth;
 - scrypt password hashing, rehash detection and policy;
 - setup-token lifecycle (single use, expiry, hash-only storage);
-- login throttling;
+- login throttling and durable lockout audit events;
+- self-signed certificate generation, key permissions, TLS loading;
+- HTTPS dashboard, HSTS/CSP headers, `Secure` cookies and remote CIDR guards;
 - admin setup/login/logout, session cookies, CSRF enforcement, user CRUD and audit;
 - IPC token auth, auth-state push and proxy snapshots;
 - live connection registry totals, cumulative per-protocol/user aggregation,
@@ -428,6 +504,7 @@ control-plane restarts until retention removes them.
   processes.
 - Ports below 1024 need root; the defaults avoid that.
 - `node:sqlite` ships inside Node — no `node-gyp`, no `better-sqlite3` build.
+- `npm run tls:init` needs only Node.js; no OpenSSL binary is required.
 - Termux:Boot integration and service scripts are Phase 9.
 
 ## Project layout
@@ -437,23 +514,23 @@ server.js                 legacy-compatible entrypoint
 src/index.js              proxyd | controld | supervisor | migrate | status
 src/proxy/                HTTP/CONNECT + SOCKS5 engines, registry, parser, policy, limits, DNS pinning
 src/auth/                 proxy tokens, scrypt, sessions, CSRF, setup, throttle
-src/control/              Express control plane, API routes, IPC, history sampler, backup manager
+src/control/              Express control plane, API routes, IPC, history sampler, backups, TLS helpers
 src/db/                   node:sqlite connection, migrations, online backup, repositories
 src/config/               config loader
 src/logging/              pino logger with redaction
 src/shared/               config schema, IP/CIDR helpers, constants, errors
 src/dashboard/public/     hash-routed dashboard, login and setup UI
-scripts/                  supervisor, start/stop
+scripts/                  supervisor, start/stop, self-signed TLS certificate generator
 tests/                    unit + integration tests
 ```
 
 ## Roadmap
 
-Phase 7 is complete: `controld` samples proxyd's cumulative counters into
-SQLite, serves durable range analytics, enforces traffic/audit/backup retention,
-and provides manual/scheduled online backups with dashboard management. Phase 8
-is next: security hardening, remote access and dashboard TLS, followed by Termux
-deployment in Phase 9.
+Phase 8 is complete: the dashboard supports HTTPS with supplied or
+`node:crypto`-generated certificates, secure cookies/HSTS/CSP hardening, explicit
+TLS-gated remote access, optional client CIDR allowlists, login-lockout audit
+events and transport state in the API/dashboard. Phase 9 is next: Termux boot,
+wake-lock and supervisor deployment integration.
 
 ## License
 

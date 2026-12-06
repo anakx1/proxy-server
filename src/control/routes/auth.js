@@ -24,8 +24,13 @@ function setSessionCookie(res, token, expiresAt, secure) {
   });
 }
 
-function clearSessionCookie(res) {
-  res.clearCookie(AUTH.SESSION_COOKIE, { httpOnly: true, sameSite: 'strict', path: '/' });
+function clearSessionCookie(res, secure = false) {
+  res.clearCookie(AUTH.SESSION_COOKIE, {
+    httpOnly: true,
+    sameSite: 'strict',
+    secure,
+    path: '/',
+  });
 }
 
 function createAuthRouter({ db, logger, throttle, csrfSecret }) {
@@ -103,7 +108,7 @@ function createAuthRouter({ db, logger, throttle, csrfSecret }) {
           : false;
 
       if (!admin || !passwordOk || admin.enabled !== 1) {
-        throttle.fail(ip, username);
+        const failure = throttle.fail(ip, username);
         recordAudit(db, {
           actorType: 'admin',
           actorId: admin ? String(admin.id) : null,
@@ -111,6 +116,24 @@ function createAuthRouter({ db, logger, throttle, csrfSecret }) {
           target: username || null,
           ip,
         });
+        if (failure.locked) {
+          recordAudit(db, {
+            actorType: 'system',
+            action: 'login_locked',
+            target: username || null,
+            ip,
+            detail: {
+              retryAfterMs: failure.retryAfterMs,
+              reason: username
+                ? 'ip or username failure threshold reached'
+                : 'ip failure threshold reached',
+            },
+          });
+          logger?.warn(
+            { ip, username: username || null, retryAfterMs: failure.retryAfterMs },
+            'login lockout activated'
+          );
+        }
         throw new AuthError('invalid username or password');
       }
 
@@ -157,7 +180,7 @@ function createAuthRouter({ db, logger, throttle, csrfSecret }) {
 
   router.post('/auth/logout', adminOnly, requireCsrf, (req, res) => {
     revokeSession(db, req.session.id);
-    clearSessionCookie(res);
+    clearSessionCookie(res, req.secure);
     recordAudit(db, {
       actorType: 'admin',
       actorId: String(req.admin.id),

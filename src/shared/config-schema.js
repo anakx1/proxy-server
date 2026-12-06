@@ -29,6 +29,12 @@ const DEFAULTS = Object.freeze({
   control: {
     bindHost: '127.0.0.1',
     port: 8081,
+    trustProxy: false,
+    tls: {
+      enabled: false,
+      certFile: '',
+      keyFile: '',
+    },
   },
   database: {
     path: 'data/proxy.db',
@@ -54,6 +60,8 @@ const DEFAULTS = Object.freeze({
   security: {
     allowLan: false,
     allowOpenProxy: false,
+    allowRemoteControl: false,
+    remoteControlAllowedCidrs: [],
   },
   policy: {
     allowPrivate: false,
@@ -192,7 +200,9 @@ function validateConfig(input = {}, { platform = false } = {}) {
   );
 
   const controlCfg = expectObject(merged.control, 'control');
-  expectKnownKeys(controlCfg, ['bindHost', 'port'], 'control');
+  expectKnownKeys(controlCfg, ['bindHost', 'port', 'trustProxy', 'tls'], 'control');
+  const controlTlsCfg = expectObject(controlCfg.tls, 'control.tls');
+  expectKnownKeys(controlTlsCfg, ['enabled', 'certFile', 'keyFile'], 'control.tls');
 
   const dbCfg = expectObject(merged.database, 'database');
   expectKnownKeys(dbCfg, ['path'], 'database');
@@ -210,7 +220,11 @@ function validateConfig(input = {}, { platform = false } = {}) {
   expectKnownKeys(backupsCfg, ['enabled', 'directory', 'intervalMs', 'retentionDays'], 'backups');
 
   const secCfg = expectObject(merged.security, 'security');
-  expectKnownKeys(secCfg, ['allowLan', 'allowOpenProxy'], 'security');
+  expectKnownKeys(
+    secCfg,
+    ['allowLan', 'allowOpenProxy', 'allowRemoteControl', 'remoteControlAllowedCidrs'],
+    'security'
+  );
 
   const policyCfg = expectObject(merged.policy, 'policy');
   expectKnownKeys(
@@ -285,6 +299,16 @@ function validateConfig(input = {}, { platform = false } = {}) {
     control: {
       bindHost: expectHost(controlCfg.bindHost, 'control.bindHost'),
       port: expectPort(controlCfg.port, 'control.port'),
+      trustProxy: expectBoolean(controlCfg.trustProxy, 'control.trustProxy'),
+      tls: {
+        enabled: expectBoolean(controlTlsCfg.enabled, 'control.tls.enabled'),
+        certFile: expectString(controlTlsCfg.certFile, 'control.tls.certFile', {
+          allowEmpty: true,
+        }),
+        keyFile: expectString(controlTlsCfg.keyFile, 'control.tls.keyFile', {
+          allowEmpty: true,
+        }),
+      },
     },
     database: {
       path: expectString(dbCfg.path, 'database.path'),
@@ -325,6 +349,14 @@ function validateConfig(input = {}, { platform = false } = {}) {
     security: {
       allowLan: expectBoolean(secCfg.allowLan, 'security.allowLan'),
       allowOpenProxy: expectBoolean(secCfg.allowOpenProxy, 'security.allowOpenProxy'),
+      allowRemoteControl: expectBoolean(
+        secCfg.allowRemoteControl,
+        'security.allowRemoteControl'
+      ),
+      remoteControlAllowedCidrs: expectCidrArray(
+        secCfg.remoteControlAllowedCidrs,
+        'security.remoteControlAllowedCidrs'
+      ),
     },
     policy: {
       allowPrivate: expectBoolean(policyCfg.allowPrivate, 'policy.allowPrivate'),
@@ -423,8 +455,31 @@ function validateConfig(input = {}, { platform = false } = {}) {
     }
   }
 
+  if (config.control.tls.enabled) {
+    if (!config.control.tls.certFile) {
+      fail('control.tls.certFile is required when dashboard TLS is enabled');
+    }
+    if (!config.control.tls.keyFile) {
+      fail('control.tls.keyFile is required when dashboard TLS is enabled');
+    }
+  }
+
   if (!isLoopbackHost(config.control.bindHost)) {
-    fail('remote dashboard access is not supported yet; bind control.bindHost to loopback until the TLS phase.');
+    if (!config.security.allowRemoteControl) {
+      fail(
+        'control.bindHost is not loopback but security.allowRemoteControl is false. ' +
+          'Keep the dashboard on loopback or set ALLOW_REMOTE_CONTROL=true explicitly.'
+      );
+    }
+    if (!config.control.tls.enabled) {
+      fail(
+        'remote dashboard access requires control.tls.enabled=true with a certificate and key. ' +
+          'Plain HTTP dashboards must stay loopback-only.'
+      );
+    }
+    if (!config.control.tls.certFile || !config.control.tls.keyFile) {
+      fail('remote dashboard access requires control.tls.certFile and control.tls.keyFile');
+    }
   }
 
   return deepFreeze(config);

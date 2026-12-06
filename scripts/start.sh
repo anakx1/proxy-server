@@ -18,5 +18,6 @@ fi
 
 nohup node scripts/supervisor.js >> data/supervisor.log 2>&1 &
 echo "$!" > run/supervisor.pid
+SCHEME="$(node -e "try { const { loadConfig } = require('./src/config/loader'); process.stdout.write(loadConfig({ ensureDirs: false, platform: true }).control.tls.enabled ? 'https' : 'http'); } catch { process.stdout.write('http'); }")"
 echo "started supervisor pid $(cat run/supervisor.pid)"
-echo "control plane: http://127.0.0.1:${CONTROL_PORT:-8081}/  |  proxy: 127.0.0.1:${PROXY_HTTP_PORT:-8080}"
+echo "control plane: ${SCHEME}://127.0.0.1:${CONTROL_PORT:-8081}/  |  proxy: 127.0.0.1:${PROXY_HTTP_PORT:-8080}"

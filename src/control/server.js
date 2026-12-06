@@ -1,17 +1,25 @@
 'use strict';
 
 const http = require('node:http');
+const https = require('node:https');
 const path = require('node:path');
 const express = require('express');
 const helmet = require('helmet');
 
-const { VERSION, PHASE, DASHBOARD_DIR } = require('../shared/constants');
+const { VERSION, PHASE, DASHBOARD_DIR, isLoopbackHost } = require('../shared/constants');
 const { AppError } = require('../shared/errors');
 const { createAuthRouter } = require('./routes/auth');
 const { createUsersRouter } = require('./routes/users');
 const { createAnalyticsRouter } = require('./routes/analytics');
 const { createBackupsRouter } = require('./routes/backups');
-const { clientIp, requireAdmin, sameOrigin, sessionTokenFrom } = require('./middleware');
+const {
+  clientIp,
+  remoteControlGuard,
+  requireAdmin,
+  sameOrigin,
+  sessionTokenFrom,
+} = require('./middleware');
+const { loadTlsOptions } = require('./tls');
 const { LoginThrottle } = require('../auth/throttle');
 const { findSession } = require('../auth/sessions');
 const { countAdmins } = require('../auth/setup');
@@ -47,9 +55,9 @@ function monitorPayload(proxy) {
 }
 
 /**
- * Control-plane HTTP server. The dashboard and management API are admin-only;
- * /healthz and the setup/login endpoints are public but loopback-bound by
- * configuration.
+ * Control-plane HTTP/HTTPS server. The dashboard and management API are
+ * admin-only; /healthz and the setup/login endpoints are public. The listener
+ * is loopback-bound unless TLS + explicit remote-control opt-in are configured.
  */
 function createControlServer({
   config,
@@ -63,11 +71,33 @@ function createControlServer({
 }) {
   const app = express();
   const startedAt = Date.now();
+  const tlsOptions = config.control.tls?.enabled
+    ? loadTlsOptions(config.control.tls, { logger })
+    : null;
+  const secure = Boolean(tlsOptions);
+  const remote = !isLoopbackHost(config.control.bindHost);
 
   app.disable('x-powered-by');
-  // The dashboard is served over plain HTTP on loopback for now; upgrading
-  // requests to HTTPS would break its assets.
-  app.use(helmet({ contentSecurityPolicy: { directives: { 'upgrade-insecure-requests': null } } }));
+  // Trust forwarded headers only when the immediate peer is a loopback reverse
+  // proxy. Trusting every direct peer would let remote clients spoof their IP.
+  if (config.control.trustProxy) app.set('trust proxy', 'loopback');
+
+  const helmetOptions = {
+    // CSP's upgrade directive would break plain-HTTP loopback assets.
+    contentSecurityPolicy: secure
+      ? true
+      : { directives: { 'upgrade-insecure-requests': null } },
+    referrerPolicy: { policy: 'no-referrer' },
+    strictTransportSecurity: secure
+      ? { maxAge: 15_552_000, includeSubDomains: false, preload: false }
+      : false,
+  };
+  app.use(helmet(helmetOptions));
+  app.use((req, res, next) => {
+    res.set('X-Robots-Tag', 'noindex, nofollow');
+    next();
+  });
+  app.use(remoteControlGuard(config));
   app.use(express.json({ limit: '64kb' }));
   app.use(sameOrigin);
   app.use('/api', (req, res, next) => {
@@ -110,6 +140,17 @@ function createControlServer({
         users: countEnabledUsers(db),
         setupRequired: countAdmins(db) === 0,
       },
+      control: {
+        bindHost: config.control.bindHost,
+        port: config.control.port,
+        trustProxy: config.control.trustProxy,
+        remote,
+      },
+      security: {
+        tls: { enabled: secure, remote },
+        client: { ip: clientIp(req), secure: Boolean(req.secure) },
+        remoteAllowedCidrs: config.security.remoteControlAllowedCidrs,
+      },
       proxy: {
         connected: proxy.connected,
         fresh: proxy.fresh,
@@ -143,6 +184,11 @@ function createControlServer({
   app.use('/api', adminOnly, createUsersRouter({ db, ipc }));
 
   // --- Dashboard pages (cookie-gated) --------------------------------------
+  function sendPage(res, file) {
+    res.set('Cache-Control', 'no-store');
+    res.sendFile(path.join(staticDir, file));
+  }
+
   app.get('/', (req, res) => {
     if (countAdmins(db) === 0) {
       res.redirect('/setup');
@@ -152,7 +198,7 @@ function createControlServer({
       res.redirect('/login');
       return;
     }
-    res.sendFile(path.join(staticDir, 'index.html'));
+    sendPage(res, 'index.html');
   });
 
   app.get('/login', (req, res) => {
@@ -160,7 +206,7 @@ function createControlServer({
       res.redirect('/');
       return;
     }
-    res.sendFile(path.join(staticDir, 'login.html'));
+    sendPage(res, 'login.html');
   });
 
   app.get('/setup', (req, res) => {
@@ -168,7 +214,7 @@ function createControlServer({
       res.redirect('/login');
       return;
     }
-    res.sendFile(path.join(staticDir, 'setup.html'));
+    sendPage(res, 'setup.html');
   });
 
   app.use(express.static(staticDir, { index: false, maxAge: '1h' }));
@@ -204,7 +250,7 @@ function createControlServer({
     res.status(status).type('text/plain').send(status === 401 ? 'Unauthorized' : 'Error');
   });
 
-  const server = http.createServer(app);
+  const server = secure ? https.createServer(tlsOptions, app) : http.createServer(app);
   server.headersTimeout = 20_000;
   server.requestTimeout = 30_000;
   server.keepAliveTimeout = 5_000;
@@ -241,7 +287,14 @@ function createControlServer({
     });
   }
 
-  return { app, server, start, stop, address: () => server.address() };
+  return {
+    app,
+    server,
+    start,
+    stop,
+    secure,
+    address: () => server.address(),
+  };
 }
 
 module.exports = { createControlServer };

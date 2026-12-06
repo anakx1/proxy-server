@@ -1,8 +1,9 @@
 'use strict';
 
 /**
- * In-memory login throttling. Phase 8 will persist bans and security events;
- * for now this protects the dashboard login without touching the database.
+ * In-memory login throttling. Lockout events are written to the durable audit
+ * trail by the auth route; the counters intentionally stay process-local and
+ * reset when controld restarts.
  */
 class LoginThrottle {
   constructor({
@@ -47,12 +48,25 @@ class LoginThrottle {
     const now = this.now();
 
     const ipEntry = this.#entry(this.byIp, ip || 'unknown');
+    const ipWasLocked = ipEntry.lockedUntil > now;
     ipEntry.failures += 1;
     if (ipEntry.failures >= this.maxIpFailures) ipEntry.lockedUntil = now + this.lockoutMs;
 
     const userEntry = this.#entry(this.byUser, username || 'unknown');
+    const userWasLocked = userEntry.lockedUntil > now;
     userEntry.failures += 1;
-    if (userEntry.failures >= this.maxUserFailures) userEntry.lockedUntil = now + this.lockoutMs;
+    if (userEntry.failures >= this.maxUserFailures) {
+      userEntry.lockedUntil = now + this.lockoutMs;
+    }
+
+    const ipLockedNow = !ipWasLocked && ipEntry.lockedUntil > now;
+    const userLockedNow = !userWasLocked && userEntry.lockedUntil > now;
+    const locked = ipLockedNow || userLockedNow;
+    const lockedUntil = Math.max(ipEntry.lockedUntil, userEntry.lockedUntil);
+    return {
+      locked,
+      retryAfterMs: lockedUntil > now ? lockedUntil - now : 0,
+    };
   }
 
   success(ip, username) {

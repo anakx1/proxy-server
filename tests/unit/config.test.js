@@ -12,6 +12,10 @@ test('loads defaults from config/default.json', () => {
   assert.equal(config.proxy.http.port, 8080);
   assert.equal(config.proxy.http.bindHost, '127.0.0.1');
   assert.equal(config.control.port, 8081);
+  assert.equal(config.control.trustProxy, false);
+  assert.deepEqual(config.control.tls, { enabled: false, certFile: '', keyFile: '' });
+  assert.equal(config.security.allowRemoteControl, false);
+  assert.deepEqual(config.security.remoteControlAllowedCidrs, []);
   assert.equal(config.proxy.socks5.enabled, false);
   assert.equal(config.proxy.socks5.handshakeTimeoutMs, 10_000);
   assert.equal(config.proxy.socks5.idleTimeoutMs, 30_000);
@@ -120,10 +124,82 @@ test('open-proxy override is explicit', () => {
   assert.equal(config.security.allowOpenProxy, true);
 });
 
-test('dashboard must stay on loopback until remote access is hardened', () => {
+test('remote dashboard access requires explicit opt-in, TLS and credentials', () => {
   assert.throws(
     () => validateConfig({ control: { bindHost: '0.0.0.0' } }),
-    /bind control.bindHost to loopback/
+    /allowRemoteControl is false/
+  );
+  assert.throws(
+    () =>
+      validateConfig({
+        control: { bindHost: '0.0.0.0' },
+        security: { allowRemoteControl: true },
+      }),
+    /requires control\.tls\.enabled=true/
+  );
+  assert.throws(
+    () => validateConfig({ control: { tls: { enabled: true } } }),
+    /control\.tls\.certFile is required/
+  );
+
+  const config = validateConfig({
+    control: {
+      bindHost: '0.0.0.0',
+      tls: { enabled: true, certFile: 'data/tls/server.crt', keyFile: 'data/tls/server.key' },
+    },
+    security: { allowRemoteControl: true, remoteControlAllowedCidrs: ['192.168.1.0/24'] },
+  });
+  assert.equal(config.control.tls.enabled, true);
+  assert.equal(config.control.bindHost, '0.0.0.0');
+  assert.deepEqual(config.security.remoteControlAllowedCidrs, ['192.168.1.0/24']);
+});
+
+test('experimental TLS on loopback still requires a cert and key', () => {
+  assert.throws(
+    () => validateConfig({ control: { tls: { enabled: true, certFile: 'cert.pem' } } }),
+    /control\.tls\.keyFile is required/
+  );
+
+  const config = validateConfig({
+    control: { tls: { enabled: true, certFile: 'cert.pem', keyFile: 'key.pem' } },
+  });
+  assert.equal(config.control.tls.enabled, true);
+});
+
+test('environment variables configure dashboard TLS and remote access', () => {
+  const config = loadConfig({
+    env: {
+      CONTROL_TLS_ENABLED: 'true',
+      CONTROL_TLS_CERT: 'data/tls/server.crt',
+      CONTROL_TLS_KEY: 'data/tls/server.key',
+      CONTROL_TRUST_PROXY: 'true',
+      ALLOW_REMOTE_CONTROL: 'true',
+      CONTROL_HOST: '0.0.0.0',
+      CONTROL_ALLOWED_CIDRS: '192.168.1.0/24,10.0.0.0/8',
+    },
+    ensureDirs: false,
+  });
+
+  assert.equal(config.control.tls.enabled, true);
+  assert.match(config.control.tls.certFile, /\/data\/tls\/server\.crt$/);
+  assert.match(config.control.tls.keyFile, /\/data\/tls\/server\.key$/);
+  assert.equal(config.control.trustProxy, true);
+  assert.equal(config.control.bindHost, '0.0.0.0');
+  assert.equal(config.security.allowRemoteControl, true);
+  assert.deepEqual(config.security.remoteControlAllowedCidrs, ['192.168.1.0/24', '10.0.0.0/8']);
+});
+
+test('rejects invalid remote-control CIDRs', () => {
+  assert.throws(
+    () =>
+      validateConfig({
+        control: {
+          bindHost: '0.0.0.0',
+          tls: { enabled: true, certFile: 'cert.pem', keyFile: 'key.pem' },
+        },
+        security: { allowRemoteControl: true, remoteControlAllowedCidrs: ['not-a-cidr'] },
+      }),
+    /remoteControlAllowedCidrs/
   );
 });
 

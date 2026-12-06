@@ -4,32 +4,32 @@ const REFRESH_MS = 3000;
 
 const VIEWS = {
   overview: {
-    eyebrow: 'Phase 7 · Operations console',
+    eyebrow: 'Phase 8 · Operations console',
     title: 'Overview',
     subtitle: 'A live view of the control plane, proxy engines and traffic.',
   },
   traffic: {
-    eyebrow: 'Phase 7 · Live traffic',
+    eyebrow: 'Phase 8 · Live traffic',
     title: 'Traffic',
     subtitle: 'Bandwidth history and the connections currently moving through the proxy.',
   },
   analytics: {
-    eyebrow: 'Phase 7 · Durable analytics',
+    eyebrow: 'Phase 8 · Durable analytics',
     title: 'Analytics',
     subtitle: 'Persisted traffic totals, time-bucketed history and per-user breakdowns.',
   },
   users: {
-    eyebrow: 'Phase 7 · Access control',
+    eyebrow: 'Phase 8 · Access control',
     title: 'Proxy users',
     subtitle: 'Issue, rotate and revoke per-device proxy tokens.',
   },
   activity: {
-    eyebrow: 'Phase 7 · Audit trail',
+    eyebrow: 'Phase 8 · Audit trail',
     title: 'Activity',
     subtitle: 'Administrative and security-relevant events recorded by the control plane.',
   },
   backups: {
-    eyebrow: 'Phase 7 · Recovery',
+    eyebrow: 'Phase 8 · Recovery',
     title: 'Backups',
     subtitle: 'Create and download consistent SQLite backups without stopping the proxy.',
   },
@@ -234,6 +234,7 @@ async function refreshStatus() {
     setText('socks5-detail', 'status unavailable');
     setValue('db-status', 'unknown', 'bad');
     setText('db-detail', 'status unavailable');
+    setText('side-security', 'transport unknown');
     updateLiveState();
   }
 }
@@ -297,8 +298,20 @@ function renderEndpoints() {
 
   const control = qs('endpoint-control');
   if (control) control.textContent = window.location.origin;
-  setBadge('endpoint-control-state', 'loopback', 'ok');
-  setText('endpoint-summary', 'loopback · per-user tokens');
+
+  const security = state.status?.security || {};
+  const tls = Boolean(security.tls?.enabled);
+  const remote = Boolean(security.tls?.remote);
+  const secureRequest = Boolean(security.client?.secure);
+  setBadge('endpoint-control-state', tls ? 'TLS' : 'HTTP', tls ? 'ok' : 'warn');
+  setText(
+    'endpoint-summary',
+    `${remote ? 'remote' : 'loopback'} · ${secureRequest ? 'encrypted' : 'unencrypted'} · per-user tokens`
+  );
+  setText(
+    'side-security',
+    `${remote ? 'remote' : 'loopback'} · ${tls ? 'TLS' : 'HTTP'} · sessions expire after 12h`
+  );
 }
 
 function renderEndpoint(key, service, scheme) {

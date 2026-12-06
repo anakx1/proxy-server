@@ -20,7 +20,13 @@
   },
   "control": {
     "bindHost": "127.0.0.1",
-    "port": 8081
+    "port": 8081,
+    "trustProxy": false,
+    "tls": {
+      "enabled": false,
+      "certFile": "",
+      "keyFile": ""
+    }
   },
   "database": {
     "path": "data/proxy.db"
@@ -45,7 +51,9 @@
   },
   "security": {
     "allowLan": false,
-    "allowOpenProxy": false
+    "allowOpenProxy": false,
+    "allowRemoteControl": false,
+    "remoteControlAllowedCidrs": []
   },
   "policy": {
     "allowPrivate": false,

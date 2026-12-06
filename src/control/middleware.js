@@ -1,9 +1,10 @@
 'use strict';
 
-const { AUTH } = require('../shared/constants');
+const { AUTH, isLoopbackAddress, isLoopbackHost } = require('../shared/constants');
 const { findSession, touchSession } = require('../auth/sessions');
 const { csrfTokenFor, verifyCsrf } = require('../auth/csrf');
 const { AuthError, ForbiddenError } = require('../shared/errors');
+const { cidrContains, isIpLiteral, normalizeIp } = require('../shared/ip');
 
 function parseCookies(header) {
   const cookies = {};
@@ -29,7 +30,32 @@ function sessionTokenFrom(req) {
 }
 
 function clientIp(req) {
-  return req.socket?.remoteAddress || req.ip || null;
+  return req.ip || req.socket?.remoteAddress || null;
+}
+
+function isAllowedRemoteControlAddress(address, allowedCidrs = []) {
+  const ip = normalizeIp(address);
+  if (!ip || !isIpLiteral(ip)) return false;
+  if (isLoopbackAddress(ip)) return true;
+  if (!allowedCidrs.length) return true;
+  return allowedCidrs.some((cidr) => cidrContains(cidr, ip));
+}
+
+/**
+ * Restrict remote dashboard clients to an optional CIDR allowlist. Loopback is
+ * always allowed; the guard is a no-op when the control plane is loopback-bound.
+ */
+function remoteControlGuard(config) {
+  if (isLoopbackHost(config.control.bindHost)) return (req, res, next) => next();
+
+  const allowedCidrs = config.security.remoteControlAllowedCidrs || [];
+  return (req, res, next) => {
+    if (isAllowedRemoteControlAddress(clientIp(req), allowedCidrs)) {
+      next();
+      return;
+    }
+    next(new ForbiddenError('remote dashboard access denied'));
+  };
 }
 
 function requireAdmin(db, { csrfSecret }) {
@@ -94,6 +120,8 @@ module.exports = {
   parseCookies,
   sessionTokenFrom,
   clientIp,
+  isAllowedRemoteControlAddress,
+  remoteControlGuard,
   requireAdmin,
   requireCsrf,
   sameOrigin,

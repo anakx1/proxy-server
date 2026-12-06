@@ -136,10 +136,13 @@ test('setup, login, sessions, CSRF, user CRUD and auth-state IPC', async (t) => 
   // --- admin API ------------------------------------------------------------
   const status = await jsonFetch(`${base}/api/status`, { cookie });
   assert.equal(status.response.status, 200);
-  assert.equal(status.data.phase, 7);
+  assert.equal(status.data.phase, 8);
   assert.equal(status.data.admin.username, 'admin');
   assert.equal(status.data.auth.users, 0);
   assert.equal(status.data.auth.setupRequired, false);
+  assert.equal(status.data.security.tls.enabled, false);
+  assert.equal(status.data.security.tls.remote, false);
+  assert.equal(status.data.security.client.secure, false);
 
   insertTrafficSample(db, {
     ts: Date.now() - 30_000,

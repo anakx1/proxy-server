@@ -11,7 +11,9 @@ test('locks an IP after repeated failures and unlocks after the window', () => {
 
   for (let i = 0; i < 3; i += 1) {
     assert.equal(throttle.check('1.2.3.4', 'admin').allowed, true);
-    throttle.fail('1.2.3.4', 'admin');
+    const failure = throttle.fail('1.2.3.4', 'admin');
+    assert.equal(failure.locked, i === 2);
+    if (i === 2) assert.ok(failure.retryAfterMs > 0);
   }
 
   const locked = throttle.check('1.2.3.4', 'admin');

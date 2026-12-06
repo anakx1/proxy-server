@@ -101,6 +101,10 @@ function overridesFromEnv(env) {
 
   setPath(overrides, ['control', 'port'], envInt(env, 'CONTROL_PORT'));
   setPath(overrides, ['control', 'bindHost'], env.CONTROL_HOST || undefined);
+  setPath(overrides, ['control', 'trustProxy'], envBool(env, 'CONTROL_TRUST_PROXY'));
+  setPath(overrides, ['control', 'tls', 'enabled'], envBool(env, 'CONTROL_TLS_ENABLED'));
+  setPath(overrides, ['control', 'tls', 'certFile'], env.CONTROL_TLS_CERT);
+  setPath(overrides, ['control', 'tls', 'keyFile'], env.CONTROL_TLS_KEY);
 
   setPath(overrides, ['database', 'path'], env.DB_PATH || undefined);
 
@@ -118,6 +122,16 @@ function overridesFromEnv(env) {
 
   setPath(overrides, ['security', 'allowLan'], envBool(env, 'ALLOW_LAN'));
   setPath(overrides, ['security', 'allowOpenProxy'], envBool(env, 'ALLOW_OPEN_PROXY'));
+  setPath(
+    overrides,
+    ['security', 'allowRemoteControl'],
+    envBool(env, 'ALLOW_REMOTE_CONTROL')
+  );
+  setPath(
+    overrides,
+    ['security', 'remoteControlAllowedCidrs'],
+    envList(env, 'CONTROL_ALLOWED_CIDRS')
+  );
 
   setPath(overrides, ['policy', 'allowPrivate'], envBool(env, 'ALLOW_PRIVATE_DESTINATIONS'));
   setPath(overrides, ['policy', 'allowLoopback'], envBool(env, 'ALLOW_LOOPBACK_DESTINATIONS'));
@@ -178,6 +192,14 @@ function loadConfig({ env = process.env, ensureDirs = true, platform = false } =
     backups: {
       ...config.backups,
       directory: resolvePath(config.backups.directory),
+    },
+    control: {
+      ...config.control,
+      tls: {
+        ...config.control.tls,
+        certFile: config.control.tls.certFile ? resolvePath(config.control.tls.certFile) : '',
+        keyFile: config.control.tls.keyFile ? resolvePath(config.control.tls.keyFile) : '',
+      },
     },
   };
 
