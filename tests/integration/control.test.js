@@ -8,6 +8,8 @@ const net = require('node:net');
 const { openDatabase, closeDatabase, migrate } = require('../../src/db/connection');
 const { ControlIpcServer, ProxyIpcClient } = require('../../src/control/ipc');
 const { createControlServer } = require('../../src/control/server');
+const { BackupManager } = require('../../src/control/backups');
+const { insertTrafficSample } = require('../../src/db/repositories/traffic');
 const { getCsrfSecret } = require('../../src/auth/csrf');
 const { ensureSetupToken } = require('../../src/auth/setup');
 const { buildAuthState } = require('../../src/auth/state');
@@ -44,6 +46,11 @@ test('setup, login, sessions, CSRF, user CRUD and auth-state IPC', async (t) => 
   const db = openDatabase(path.join(dir, 'proxy.db'));
   migrate(db, { migrationsDir: MIGRATIONS_DIR });
   const csrfSecret = getCsrfSecret(db);
+  const backupManager = new BackupManager({
+    db,
+    directory: path.join(dir, 'backups'),
+    retentionDays: 30,
+  });
 
   const ipc = new ControlIpcServer({
     socketPath,
@@ -52,7 +59,13 @@ test('setup, login, sessions, CSRF, user CRUD and auth-state IPC', async (t) => 
   });
   await ipc.start();
 
-  const control = createControlServer({ config: testConfig(), db, ipc, csrfSecret });
+  const control = createControlServer({
+    config: testConfig(),
+    db,
+    ipc,
+    csrfSecret,
+    backupManager,
+  });
   const address = await control.start();
   const base = `http://127.0.0.1:${address.port}`;
 
@@ -74,6 +87,12 @@ test('setup, login, sessions, CSRF, user CRUD and auth-state IPC', async (t) => 
 
   const anonymousMonitor = await jsonFetch(`${base}/api/monitor`);
   assert.equal(anonymousMonitor.response.status, 401);
+
+  const anonymousAnalytics = await jsonFetch(`${base}/api/analytics`);
+  assert.equal(anonymousAnalytics.response.status, 401);
+
+  const anonymousBackups = await jsonFetch(`${base}/api/backups`);
+  assert.equal(anonymousBackups.response.status, 401);
 
   const root = await fetch(`${base}/`, { redirect: 'manual' });
   assert.equal(root.status, 302);
@@ -117,10 +136,64 @@ test('setup, login, sessions, CSRF, user CRUD and auth-state IPC', async (t) => 
   // --- admin API ------------------------------------------------------------
   const status = await jsonFetch(`${base}/api/status`, { cookie });
   assert.equal(status.response.status, 200);
-  assert.equal(status.data.phase, 6);
+  assert.equal(status.data.phase, 7);
   assert.equal(status.data.admin.username, 'admin');
   assert.equal(status.data.auth.users, 0);
   assert.equal(status.data.auth.setupRequired, false);
+
+  insertTrafficSample(db, {
+    ts: Date.now() - 30_000,
+    deltaUp: 1_000,
+    deltaDown: 2_000,
+    deltaConnections: 2,
+    activeConnections: 1,
+    peakConnections: 2,
+    totalSeen: 2,
+    deltaByProtocol: { http: { connections: 2, bytesUp: 1_000, bytesDown: 2_000 } },
+    deltaByUser: { phone: { connections: 2, bytesUp: 1_000, bytesDown: 2_000 } },
+  });
+  const analytics = await jsonFetch(`${base}/api/analytics?range=1h`, { cookie });
+  assert.equal(analytics.response.status, 200);
+  assert.equal(analytics.data.range, '1h');
+  assert.equal(analytics.data.sampleCount, 1);
+  assert.equal(analytics.data.totals.bytesUp, 1_000);
+  assert.equal(analytics.data.totals.bytesDown, 2_000);
+  assert.equal(analytics.data.byUser[0].name, 'phone');
+
+  const badAnalytics = await jsonFetch(`${base}/api/analytics?range=forever`, { cookie });
+  assert.equal(badAnalytics.response.status, 400);
+
+  const initialBackups = await jsonFetch(`${base}/api/backups`, { cookie });
+  assert.equal(initialBackups.response.status, 200);
+  assert.equal(initialBackups.data.count, 0);
+  assert.deepEqual(initialBackups.data.backups, []);
+
+  const createdBackup = await jsonFetch(`${base}/api/backups`, {
+    method: 'POST',
+    cookie,
+    csrf,
+  });
+  assert.equal(createdBackup.response.status, 201);
+  assert.equal(createdBackup.data.backup.reason, 'manual');
+  assert.ok(createdBackup.data.backup.sizeBytes > 0);
+
+  const listedBackups = await jsonFetch(`${base}/api/backups`, { cookie });
+  assert.equal(listedBackups.data.count, 1);
+  assert.equal(listedBackups.data.backups[0].id, createdBackup.data.backup.id);
+
+  const download = await fetch(
+    `${base}/api/backups/${createdBackup.data.backup.id}/download`,
+    { headers: { cookie } }
+  );
+  assert.equal(download.status, 200);
+  assert.match(download.headers.get('content-disposition') || '', /attachment/);
+  assert.ok((await download.arrayBuffer()).byteLength > 0);
+
+  const deletedBackup = await jsonFetch(
+    `${base}/api/backups/${createdBackup.data.backup.id}`,
+    { method: 'DELETE', cookie, csrf }
+  );
+  assert.equal(deletedBackup.response.status, 204);
 
   const initialUsers = await jsonFetch(`${base}/api/users`, { cookie });
   assert.equal(initialUsers.response.status, 200);
@@ -251,12 +324,20 @@ test('setup, login, sessions, CSRF, user CRUD and auth-state IPC', async (t) => 
   const dashboardHtml = await dashboard.text();
   assert.match(dashboardHtml, /Personal Proxy Platform/);
   assert.match(dashboardHtml, /id="view-overview"/);
+  assert.match(dashboardHtml, /id="view-analytics"/);
+  assert.match(dashboardHtml, /id="view-backups"/);
   assert.match(dashboardHtml, /data-view-link="users"/);
 
   const audit = await jsonFetch(`${base}/api/audit?limit=20`, { cookie });
   assert.equal(audit.response.status, 200);
   const actions = audit.data.entries.map((entry) => entry.action);
-  for (const action of ['admin.setup', 'user.create', 'user.rotate_token']) {
+  for (const action of [
+    'admin.setup',
+    'backup.create',
+    'backup.delete',
+    'user.create',
+    'user.rotate_token',
+  ]) {
     assert.ok(actions.includes(action), `missing audit action ${action}`);
   }
 

@@ -27,4 +27,9 @@ function safeParse(value) {
   }
 }
 
-module.exports = { recordAudit, listAudit };
+function pruneAudit(db, cutoff) {
+  const result = db.prepare('DELETE FROM audit_log WHERE ts < ?').run(Number(cutoff));
+  return Number(result.changes || 0);
+}
+
+module.exports = { recordAudit, listAudit, pruneAudit };

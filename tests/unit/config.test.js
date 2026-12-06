@@ -17,6 +17,14 @@ test('loads defaults from config/default.json', () => {
   assert.equal(config.proxy.socks5.idleTimeoutMs, 30_000);
   assert.equal(config.proxy.socks5.connectTimeoutMs, 10_000);
   assert.equal(config.logging.level, 'info');
+  assert.equal(config.history.enabled, true);
+  assert.equal(config.history.sampleIntervalMs, 60_000);
+  assert.equal(config.history.retentionDays, 30);
+  assert.equal(config.retention.auditDays, 90);
+  assert.equal(config.backups.enabled, true);
+  assert.match(config.backups.directory, /\/data\/backups$/);
+  assert.equal(config.backups.intervalMs, 86_400_000);
+  assert.equal(config.backups.retentionDays, 30);
   assert.ok(Object.isFrozen(config));
 });
 
@@ -28,6 +36,31 @@ test('environment variables override file config (legacy names included)', () =>
   assert.equal(config.proxy.http.port, 9999);
   assert.equal(config.proxy.http.legacyAuth, 'user:secret');
   assert.equal(config.logging.level, 'debug');
+});
+
+test('environment variables configure history, retention and backups', () => {
+  const config = loadConfig({
+    env: {
+      HISTORY_ENABLED: 'false',
+      HISTORY_SAMPLE_INTERVAL_MS: '30000',
+      HISTORY_RETENTION_DAYS: '14',
+      AUDIT_RETENTION_DAYS: '180',
+      BACKUPS_ENABLED: 'false',
+      BACKUP_DIR: 'data/custom-backups',
+      BACKUP_INTERVAL_MS: '3600000',
+      BACKUP_RETENTION_DAYS: '7',
+    },
+    ensureDirs: false,
+  });
+
+  assert.equal(config.history.enabled, false);
+  assert.equal(config.history.sampleIntervalMs, 30_000);
+  assert.equal(config.history.retentionDays, 14);
+  assert.equal(config.retention.auditDays, 180);
+  assert.equal(config.backups.enabled, false);
+  assert.match(config.backups.directory, /\/data\/custom-backups$/);
+  assert.equal(config.backups.intervalMs, 3_600_000);
+  assert.equal(config.backups.retentionDays, 7);
 });
 
 test('rejects invalid ports', () => {
@@ -217,5 +250,25 @@ test('rejects malformed destination policy and limit values', () => {
   assert.throws(
     () => validateConfig({ limits: { maxRequestsPerMinutePerIp: -1 } }),
     /limits\.maxRequestsPerMinutePerIp/
+  );
+  assert.throws(
+    () => validateConfig({ history: { sampleIntervalMs: 10 } }),
+    /history\.sampleIntervalMs/
+  );
+  assert.throws(
+    () => validateConfig({ history: { retentionDays: 0 } }),
+    /history\.retentionDays/
+  );
+  assert.throws(
+    () => validateConfig({ retention: { auditDays: 0 } }),
+    /retention\.auditDays/
+  );
+  assert.throws(
+    () => validateConfig({ backups: { directory: '' } }),
+    /backups\.directory/
+  );
+  assert.throws(
+    () => validateConfig({ backups: { intervalMs: 1000 } }),
+    /backups\.intervalMs/
   );
 });

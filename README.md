@@ -2,14 +2,14 @@
 
 A self-hosted proxy platform for Termux/Android (and any Node.js host), built in
 phases. Phase 0 was inspection and planning; **Phases 1 (foundation), 2
-(identity), 3 (destination policy), 4 (SOCKS5), 5 (live monitoring) and 6
-(dashboard UI) are complete**.
+(identity), 3 (destination policy), 4 (SOCKS5), 5 (live monitoring), 6
+(dashboard UI) and 7 (history, analytics, retention, backups) are complete**.
 
 The proxy runs inside a two-process architecture with a control plane, SQLite
 persistence, IPC, structured logging, per-user proxy tokens, admin sessions,
 HTTP/HTTPS and SOCKS5 engines, destination validation/SSRF protection,
-connection limits, temporary bans, live traffic/bandwidth metrics and a full
-operations dashboard.
+connection limits, temporary bans, live and durable traffic analytics,
+scheduled online backups and a full operations dashboard.
 
 ## Status
 
@@ -22,13 +22,13 @@ operations dashboard.
 | 4 | SOCKS5 engine with shared auth, policy and limits | ✅ **done** |
 | 5 | Live monitoring and bandwidth | ✅ **done** |
 | 6 | Dashboard UI | ✅ **done** |
-| 7 | History, analytics, retention, backups | next |
-| 8 | Security hardening, audit UI, dashboard TLS | planned |
+| 7 | History, analytics, retention, backups | ✅ **done** |
+| 8 | Security hardening, dashboard TLS, remote access | next |
 | 9 | Termux deployment (boot, wake lock, supervisor) | planned |
 
-Not implemented yet: analytics/history, dashboard TLS, and Termux boot
-integration. SOCKS5 supports TCP CONNECT only; BIND and UDP ASSOCIATE are not
-implemented. Do not assume otherwise.
+Not implemented yet: dashboard TLS and Termux boot integration. SOCKS5 supports
+TCP CONNECT only; BIND and UDP ASSOCIATE are not implemented. Do not assume
+otherwise.
 
 ## Architecture
 
@@ -63,7 +63,7 @@ flow and module responsibilities.
 ```bash
 cd ~/proxy-server
 npm install
-npm test          # 96 unit + integration tests
+npm test          # 103 unit + integration tests
 ```
 
 ## Run
@@ -172,6 +172,14 @@ Unknown keys are rejected so typos fail loudly.
 | `DB_PATH` | `data/proxy.db` | SQLite file |
 | `LOG_LEVEL` | `info` | `fatal…trace` or `silent` |
 | `LOG_FILE` | *(empty)* | Also append JSON logs to a file |
+| `HISTORY_ENABLED` | `true` | Persist traffic samples for durable analytics |
+| `HISTORY_SAMPLE_INTERVAL_MS` | `60000` | Sampling interval (`1000`–`3600000`) |
+| `HISTORY_RETENTION_DAYS` | `30` | Delete traffic samples older than this many days |
+| `AUDIT_RETENTION_DAYS` | `90` | Delete audit events older than this many days |
+| `BACKUPS_ENABLED` | `true` | Enable scheduled online backups |
+| `BACKUP_DIR` | `data/backups` | Backup file directory |
+| `BACKUP_INTERVAL_MS` | `86400000` | Scheduled backup interval (minimum one hour) |
+| `BACKUP_RETENTION_DAYS` | `30` | Delete backup files and metadata older than this many days |
 | `ALLOW_LAN` | `false` | Permit non-loopback proxy binding |
 | `ALLOW_OPEN_PROXY` | `false` | Explicitly allow legacy LAN binding without the auth gate (dangerous; the platform proxy still requires tokens) |
 | `ALLOW_PRIVATE_DESTINATIONS` | `false` | Allow RFC1918/ULA/CGNAT destinations |
@@ -233,8 +241,9 @@ connects:
 
 Repeated policy or rate-limit violations temporarily ban the client IP and proxy
 user in memory (`BAN_AFTER_VIOLATIONS` within `BAN_WINDOW_MS`, for
-`BAN_DURATION_MS`). Bans reset on `proxyd` restart; durable history/audit is
-planned for later phases. Limits and rejection counters are visible in
+`BAN_DURATION_MS`). Bans reset on `proxyd` restart; durable traffic history and
+retention are handled by `controld` as described below. Limits and rejection
+counters are visible in
 `GET /api/status` and on the dashboard. SOCKS5 maps policy denials to reply code
 `0x02` (connection not allowed), DNS failures to `0x04` (host unreachable), rate
 limits/bans to `0x02`, and capacity failures to `0x01` (general failure).
@@ -257,23 +266,69 @@ ALLOW_PRIVATE_DESTINATIONS=true POLICY_ALLOWED_HOSTS=nas.home \
 ## Dashboard
 
 The dashboard is a dependency-free single-page UI served by `controld` on
-loopback. It has four hash-routed views:
+loopback. It has six hash-routed views:
 
 - **Overview** — control-plane, HTTP and SOCKS5 health, database state, active
   connection/bandwidth totals, service endpoints, traffic mix and recent audit
   events;
 - **Traffic** — live SVG bandwidth history from the proxyd IPC samples, active
   connections with client-side filtering, and per-protocol/per-user byte tables;
+- **Analytics** — durable 1 h/24 h/7 d/30 d traffic totals, a time-bucketed SVG
+  chart and per-user/per-protocol breakdowns aggregated from SQLite samples;
 - **Users** — create, filter, edit notes, enable/disable, rotate tokens and
   delete per-device proxy users; tokens are shown once in a modal;
-- **Activity** — the recent audit trail with client-side filtering.
+- **Activity** — the recent audit trail with client-side filtering;
+- **Backups** — create, list, download and delete SQLite online backups, with
+  schedule and retention metadata.
 
 Status and monitoring endpoints are polled every three seconds while the page is
-visible. Users and audit data are refreshed on load, manual refresh and after
+visible. Analytics and backup lists refresh on view navigation and manual
+refresh; users and audit data refresh on load, manual refresh and after
 mutations. All data is fetched from the existing admin APIs; the UI never talks
 to the database or proxy directly, and monitoring never blocks a tunnel. The UI
 uses no external JavaScript, fonts or CSS, which keeps the loopback dashboard
 offline-friendly and compatible with the Helmet CSP.
+
+## Durable analytics and retention
+
+`proxyd` remains database-free. Every IPC snapshot carries cumulative byte and
+connection counters per protocol and per user. `controld` samples those counters
+on `HISTORY_SAMPLE_INTERVAL_MS` (60 s by default), writes the difference to
+`traffic_samples`, and aggregates the stored deltas for the dashboard ranges.
+Because only deltas are summed, a `proxyd` restart never produces a negative
+traffic spike; the first sample of a new proxy run is treated as a fresh delta.
+If `controld` restarts while proxyd keeps running, the sampler resumes from the
+last persisted cumulative counters instead of double-counting earlier traffic.
+
+- `HISTORY_ENABLED=false` disables sampling but leaves existing history readable.
+- `HISTORY_RETENTION_DAYS` and `AUDIT_RETENTION_DAYS` are enforced at startup and
+  every 15 minutes.
+- Expired admin sessions are also purged by the same maintenance task.
+- `/api/analytics?range=1h|24h|7d|30d` returns totals, a continuous bucket series,
+  and bounded per-user/per-protocol breakdowns.
+
+Sampling is deliberately in `controld`: slow disk I/O or SQLite writes can never
+stall a proxy tunnel. If `controld` is down, `proxyd` keeps serving traffic and
+metrics resume when the control plane returns.
+
+## Backups
+
+`controld` can make consistent online SQLite backups while WAL mode is active and
+the proxy keeps running. Each backup writes a file plus metadata (size and SHA-256
+checksum) to the `backups` table.
+
+- Manual backups are available from the dashboard or `POST /api/backups`.
+- Scheduled backups run every `BACKUP_INTERVAL_MS`; a startup catch-up creates
+  one if no recent backup exists.
+- `BACKUP_RETENTION_DAYS` removes both old metadata and files.
+- Admins can download a backup with `GET /api/backups/:id/download` and delete it
+  with `DELETE /api/backups/:id` (CSRF protected).
+- The backup directory is created with mode `0700`; backup files are `0600`.
+
+Restoring is a manual operation: stop the platform, remove the current
+`proxy.db`, `proxy.db-wal` and `proxy.db-shm`, place the backup as
+`data/proxy.db`, and restart. Automated restore is intentionally not part of
+Phase 7.
 
 ## Authentication model
 
@@ -311,6 +366,11 @@ and remote-access hardening phase.
 | `POST /api/users/:id/rotate-token` | admin + CSRF | Issue a new token |
 | `DELETE /api/users/:id` | admin + CSRF | Delete a user |
 | `GET /api/audit?limit=50` | admin | Recent audit events |
+| `GET /api/analytics?range=24h` | admin | Durable totals, bucket series and per-user/protocol breakdowns (`1h`, `24h`, `7d`, `30d`) |
+| `GET /api/backups` | admin | Backup schedule, count, latest metadata and recent backups |
+| `POST /api/backups` | admin + CSRF | Create a manual online backup |
+| `GET /api/backups/:id/download` | admin | Download a backup file as an attachment |
+| `DELETE /api/backups/:id` | admin + CSRF | Delete a backup file and its metadata |
 
 ### Live monitoring
 
@@ -318,14 +378,15 @@ and remote-access hardening phase.
 CONNECT and SOCKS5 connection. When a connection closes its final byte deltas
 are folded into process-lifetime totals, while live entries expose per-connection
 bytes, age, client, user and destination. Each IPC snapshot computes aggregate
-down/up rates from the previous sample and keeps the last 60 rate samples for a
-future sparkline. `/api/monitor` returns the detailed view; `/api/status` carries
+down/up rates from the previous sample and keeps the last 60 rate samples for the
+live chart. Cumulative per-protocol and per-user totals are also included for
+durable sampling. `/api/monitor` returns the detailed view; `/api/status` carries
 the bandwidth summary. The dashboard polls both every three seconds without
 touching proxy connections.
 
-Monitoring is intentionally in-memory in Phase 5: rates/totals reset when
-`proxyd` restarts, and completed connections are not retained in database
-history. Durable analytics and retention belong to Phase 7.
+Live rates and totals reset when `proxyd` restarts. Durable analytics come from
+the sampled `traffic_samples` table in `controld`, so they survive proxy and
+control-plane restarts until retention removes them.
 
 ## Tests
 
@@ -335,7 +396,7 @@ history. Durable analytics and retention belong to Phase 7.
 - log redaction (credentials, cookies, tokens);
 - host:port parser including the historical `CONNECT host:99999` crash vector;
 - migrations (idempotent, checksum drift detection, WAL);
-- online backup and restore;
+- online backup creation and readability;
 - HTTP forwarding, auth (`407`/`200`), CONNECT tunneling, invalid CONNECT ports;
 - per-user proxy tokens: accept/reject, case handling, revocation, CONNECT auth;
 - scrypt password hashing, rehash detection and policy;
@@ -343,9 +404,14 @@ history. Durable analytics and retention belong to Phase 7.
 - login throttling;
 - admin setup/login/logout, session cookies, CSRF enforcement, user CRUD and audit;
 - IPC token auth, auth-state push and proxy snapshots;
-- live connection registry totals, per-protocol/user aggregation, eviction
-  accounting, bandwidth rates and bounded history;
+- live connection registry totals, cumulative per-protocol/user aggregation,
+  eviction accounting, bandwidth rates and bounded history;
 - admin-only `/api/monitor` and bandwidth fields in `/api/status`;
+- durable traffic deltas, proxyd-restart handling, range aggregation and
+  traffic/audit retention pruning;
+- backup creation, metadata listing, download, deletion, scheduling and
+  retention pruning;
+- admin-only analytics/backup APIs;
 - dashboard shell/routing markup, script syntax, element-ID consistency,
   no-external-assets policy and responsive CSS;
 - destination host/port/CIDR policy, private/loopback/link-local/metadata ranges,
@@ -371,8 +437,8 @@ server.js                 legacy-compatible entrypoint
 src/index.js              proxyd | controld | supervisor | migrate | status
 src/proxy/                HTTP/CONNECT + SOCKS5 engines, registry, parser, policy, limits, DNS pinning
 src/auth/                 proxy tokens, scrypt, sessions, CSRF, setup, throttle
-src/control/              Express control plane, API routes, unix-socket IPC
-src/db/                   node:sqlite connection, migrations, backup, repositories
+src/control/              Express control plane, API routes, IPC, history sampler, backup manager
+src/db/                   node:sqlite connection, migrations, online backup, repositories
 src/config/               config loader
 src/logging/              pino logger with redaction
 src/shared/               config schema, IP/CIDR helpers, constants, errors
@@ -383,10 +449,11 @@ tests/                    unit + integration tests
 
 ## Roadmap
 
-Phase 6 is complete: the dashboard now provides routed Overview, Traffic, Users
-and Activity views, live bandwidth history, client-side filters, user-note
-editing and modal token handling. Phase 7 is next: durable history, analytics,
-retention and backups, followed by hardening/TLS and Termux deployment.
+Phase 7 is complete: `controld` samples proxyd's cumulative counters into
+SQLite, serves durable range analytics, enforces traffic/audit/backup retention,
+and provides manual/scheduled online backups with dashboard management. Phase 8
+is next: security hardening, remote access and dashboard TLS, followed by Termux
+deployment in Phase 9.
 
 ## License
 

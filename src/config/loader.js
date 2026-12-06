@@ -107,6 +107,15 @@ function overridesFromEnv(env) {
   setPath(overrides, ['logging', 'level'], env.LOG_LEVEL || undefined);
   setPath(overrides, ['logging', 'file'], env.LOG_FILE);
 
+  setPath(overrides, ['history', 'enabled'], envBool(env, 'HISTORY_ENABLED'));
+  setPath(overrides, ['history', 'sampleIntervalMs'], envInt(env, 'HISTORY_SAMPLE_INTERVAL_MS'));
+  setPath(overrides, ['history', 'retentionDays'], envInt(env, 'HISTORY_RETENTION_DAYS'));
+  setPath(overrides, ['retention', 'auditDays'], envInt(env, 'AUDIT_RETENTION_DAYS'));
+  setPath(overrides, ['backups', 'enabled'], envBool(env, 'BACKUPS_ENABLED'));
+  setPath(overrides, ['backups', 'directory'], env.BACKUP_DIR || undefined);
+  setPath(overrides, ['backups', 'intervalMs'], envInt(env, 'BACKUP_INTERVAL_MS'));
+  setPath(overrides, ['backups', 'retentionDays'], envInt(env, 'BACKUP_RETENTION_DAYS'));
+
   setPath(overrides, ['security', 'allowLan'], envBool(env, 'ALLOW_LAN'));
   setPath(overrides, ['security', 'allowOpenProxy'], envBool(env, 'ALLOW_OPEN_PROXY'));
 
@@ -166,6 +175,10 @@ function loadConfig({ env = process.env, ensureDirs = true, platform = false } =
       ...config.logging,
       file: config.logging.file ? resolvePath(config.logging.file) : '',
     },
+    backups: {
+      ...config.backups,
+      directory: resolvePath(config.backups.directory),
+    },
   };
 
   if (ensureDirs) {
@@ -173,6 +186,7 @@ function loadConfig({ env = process.env, ensureDirs = true, platform = false } =
     ensureDir(RUN_DIR);
     ensureDir(path.dirname(resolved.database.path));
     if (resolved.logging.file) ensureDir(path.dirname(resolved.logging.file));
+    if (resolved.backups.enabled) ensureDir(resolved.backups.directory);
   }
 
   return deepFreeze(resolved);

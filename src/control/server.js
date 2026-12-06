@@ -9,6 +9,8 @@ const { VERSION, PHASE, DASHBOARD_DIR } = require('../shared/constants');
 const { AppError } = require('../shared/errors');
 const { createAuthRouter } = require('./routes/auth');
 const { createUsersRouter } = require('./routes/users');
+const { createAnalyticsRouter } = require('./routes/analytics');
+const { createBackupsRouter } = require('./routes/backups');
 const { clientIp, requireAdmin, sameOrigin, sessionTokenFrom } = require('./middleware');
 const { LoginThrottle } = require('../auth/throttle');
 const { findSession } = require('../auth/sessions');
@@ -57,6 +59,7 @@ function createControlServer({
   csrfSecret,
   throttle = new LoginThrottle(),
   staticDir = DASHBOARD_DIR,
+  backupManager = null,
 }) {
   const app = express();
   const startedAt = Date.now();
@@ -132,6 +135,9 @@ function createControlServer({
   app.get('/api/audit', adminOnly, (req, res) => {
     res.json({ entries: listAudit(db, { limit: req.query.limit }) });
   });
+
+  app.use('/api', adminOnly, createAnalyticsRouter({ db, config }));
+  app.use('/api', adminOnly, createBackupsRouter({ db, backupManager }));
 
   // Everything else under /api requires an admin session.
   app.use('/api', adminOnly, createUsersRouter({ db, ipc }));

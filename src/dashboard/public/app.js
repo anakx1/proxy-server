@@ -4,24 +4,34 @@ const REFRESH_MS = 3000;
 
 const VIEWS = {
   overview: {
-    eyebrow: 'Phase 6 · Operations console',
+    eyebrow: 'Phase 7 · Operations console',
     title: 'Overview',
     subtitle: 'A live view of the control plane, proxy engines and traffic.',
   },
   traffic: {
-    eyebrow: 'Phase 6 · Live traffic',
+    eyebrow: 'Phase 7 · Live traffic',
     title: 'Traffic',
     subtitle: 'Bandwidth history and the connections currently moving through the proxy.',
   },
+  analytics: {
+    eyebrow: 'Phase 7 · Durable analytics',
+    title: 'Analytics',
+    subtitle: 'Persisted traffic totals, time-bucketed history and per-user breakdowns.',
+  },
   users: {
-    eyebrow: 'Phase 6 · Access control',
+    eyebrow: 'Phase 7 · Access control',
     title: 'Proxy users',
     subtitle: 'Issue, rotate and revoke per-device proxy tokens.',
   },
   activity: {
-    eyebrow: 'Phase 6 · Audit trail',
+    eyebrow: 'Phase 7 · Audit trail',
     title: 'Activity',
     subtitle: 'Administrative and security-relevant events recorded by the control plane.',
+  },
+  backups: {
+    eyebrow: 'Phase 7 · Recovery',
+    title: 'Backups',
+    subtitle: 'Create and download consistent SQLite backups without stopping the proxy.',
   },
 };
 
@@ -31,6 +41,10 @@ const state = {
   monitor: null,
   users: [],
   audit: [],
+  analytics: null,
+  analyticsRange: '24h',
+  backups: null,
+  backupError: null,
   noteUser: null,
   view: 'overview',
   trafficFilter: '',
@@ -134,6 +148,10 @@ function formatDateTime(ms) {
   return new Date(Number(ms) || 0).toLocaleString();
 }
 
+function formatDate(ms) {
+  return new Date(Number(ms) || 0).toLocaleDateString();
+}
+
 function formatDetail(detail) {
   if (detail === null || detail === undefined) return '—';
   const text = typeof detail === 'string' ? detail : JSON.stringify(detail);
@@ -164,6 +182,9 @@ function setView(name) {
   setText('page-eyebrow', meta.eyebrow);
   setText('page-title', meta.title);
   setText('page-subtitle', meta.subtitle);
+
+  if (next === 'analytics') loadAnalytics().catch((err) => toast(err.message, 'bad'));
+  if (next === 'backups') loadBackups().catch((err) => toast(err.message, 'bad'));
 }
 
 function updateLiveState() {
@@ -616,6 +637,332 @@ function renderChart(history) {
   );
 }
 
+function rangeLabel(range) {
+  return (
+    {
+      '1h': 'last hour',
+      '24h': 'last 24 hours',
+      '7d': 'last 7 days',
+      '30d': 'last 30 days',
+    }[range] || range
+  );
+}
+
+function renderDurableChart(data) {
+  const chart = qs('history-chart');
+  const grid = qs('history-chart-grid');
+  const empty = qs('history-chart-empty');
+  const downLine = qs('history-chart-down-line');
+  const upLine = qs('history-chart-up-line');
+  const downArea = qs('history-chart-down-area');
+  if (!chart || !grid || !empty || !downLine || !upLine || !downArea) return;
+
+  grid.textContent = '';
+  downLine.setAttribute('points', '');
+  upLine.setAttribute('points', '');
+  downArea.setAttribute('d', '');
+
+  const series = Array.isArray(data?.series) ? data.series : [];
+  setText(
+    'history-chart-window',
+    `${series.length} buckets · ${rangeLabel(data?.range || state.analyticsRange)}`
+  );
+
+  if (!data?.sampleCount) {
+    empty.hidden = false;
+    empty.textContent = 'No durable traffic samples yet.';
+    return;
+  }
+
+  empty.hidden = true;
+  const width = 760;
+  const height = 240;
+  const padding = { left: 62, right: 18, top: 18, bottom: 32 };
+  const plotWidth = width - padding.left - padding.right;
+  const plotHeight = height - padding.top - padding.bottom;
+  const baseline = height - padding.bottom;
+  const maxValue = niceCeiling(
+    Math.max(
+      1,
+      ...series.map((sample) =>
+        Math.max(Number(sample.bytesUp) || 0, Number(sample.bytesDown) || 0)
+      )
+    )
+  );
+
+  for (let index = 0; index <= 4; index += 1) {
+    const ratio = index / 4;
+    const y = padding.top + plotHeight * ratio;
+    const line = svgNode('line', {
+      x1: padding.left,
+      x2: width - padding.right,
+      y1: y,
+      y2: y,
+      class: 'chart-grid-line',
+    });
+    const label = svgNode('text', {
+      x: padding.left - 8,
+      y: y + 4,
+      class: 'chart-label',
+      'text-anchor': 'end',
+    });
+    label.textContent = formatBytes(maxValue * (1 - ratio));
+    grid.append(line, label);
+  }
+
+  const point = (value, index) => {
+    const x =
+      series.length === 1
+        ? padding.left + plotWidth / 2
+        : padding.left + (index / (series.length - 1)) * plotWidth;
+    const y = baseline - Math.min((Number(value) || 0) / maxValue, 1) * plotHeight;
+    return [x, y];
+  };
+
+  const downPoints = series.map((sample, index) => point(sample.bytesDown, index));
+  const upPoints = series.map((sample, index) => point(sample.bytesUp, index));
+  const first = downPoints[0];
+  const last = downPoints[downPoints.length - 1];
+  const area = [
+    `M ${first[0]} ${baseline}`,
+    ...downPoints.map(([x, y]) => `L ${x} ${y}`),
+    `L ${last[0]} ${baseline}`,
+    'Z',
+  ].join(' ');
+
+  downArea.setAttribute('d', area);
+  downLine.setAttribute('points', downPoints.map(([x, y]) => `${x},${y}`).join(' '));
+  upLine.setAttribute('points', upPoints.map(([x, y]) => `${x},${y}`).join(' '));
+}
+
+function renderUsageRows(id, rows, emptyText) {
+  const body = qs(id);
+  if (!body) return;
+
+  body.textContent = '';
+  const list = Array.isArray(rows) ? rows : [];
+  if (!list.length) {
+    const row = document.createElement('tr');
+    const td = cell(row, emptyText, 'hint');
+    td.colSpan = 4;
+    body.appendChild(row);
+    return;
+  }
+
+  for (const item of list) {
+    const row = document.createElement('tr');
+    cell(row, item.name || '—', 'mono');
+    cell(row, String(item.connections ?? 0), 'hint');
+    cell(row, formatBytes(item.bytesUp), 'mono');
+    cell(row, formatBytes(item.bytesDown), 'mono');
+    body.appendChild(row);
+  }
+}
+
+function renderAnalytics() {
+  const data = state.analytics;
+  if (!data) {
+    setMetric('history-total', '–', '');
+    setMetric('history-down', '–', '');
+    setMetric('history-up', '–', '');
+    setMetric('history-connections', '–', '');
+    setText('history-policy', 'Durable analytics unavailable.');
+    renderDurableChart(null);
+    renderUsageRows('history-user-body', [], 'No durable user traffic yet.');
+    renderUsageRows('history-protocol-body', [], 'No durable protocol traffic yet.');
+    setText('history-user-summary', 'unavailable');
+    setText('history-protocol-summary', 'unavailable');
+    return;
+  }
+
+  const totals = data.totals || {};
+  const bytesUp = Number(totals.bytesUp) || 0;
+  const bytesDown = Number(totals.bytesDown) || 0;
+  const connections = Number(totals.connections) || 0;
+
+  setMetric('history-total', formatBytes(bytesUp + bytesDown));
+  setMetric('history-down', formatBytes(bytesDown), 'ok');
+  setMetric('history-up', formatBytes(bytesUp), 'accent-text');
+  setMetric('history-connections', String(connections));
+  setText(
+    'history-total-hint',
+    `${data.sampleCount ?? 0} samples · ${rangeLabel(data.range)}`
+  );
+  setText('history-down-hint', `${formatBytes(bytesDown)} in range`);
+  setText('history-up-hint', `${formatBytes(bytesUp)} in range`);
+  setText(
+    'history-connections-hint',
+    `peak ${Number(totals.peakActive) || 0} active · ${Number(totals.peakConnections) || 0} concurrent peak`
+  );
+  setText(
+    'history-policy',
+    `Sampled every ${formatDuration((data.sampleIntervalMs || 0) / 1000)} · retained for ${data.retentionDays ?? '?'} days`
+  );
+  setText('history-down-current', formatBytes(bytesDown));
+  setText('history-up-current', formatBytes(bytesUp));
+  setText('history-user-summary', `${(data.byUser || []).length} users in range`);
+  setText(
+    'history-protocol-summary',
+    `${(data.byProtocol || []).length} protocols in range`
+  );
+
+  renderDurableChart(data);
+  renderUsageRows(
+    'history-user-body',
+    data.byUser,
+    'No durable user traffic in this range.'
+  );
+  renderUsageRows(
+    'history-protocol-body',
+    data.byProtocol,
+    'No durable protocol traffic in this range.'
+  );
+}
+
+async function loadAnalytics() {
+  const range = state.analyticsRange;
+  const data = await api(`/api/analytics?range=${encodeURIComponent(range)}`);
+  if (range !== state.analyticsRange) return;
+  state.analytics = data;
+  const select = qs('analytics-range');
+  if (select) select.value = range;
+  renderAnalytics();
+}
+
+function backupButton(label, action, id, extraClass = '') {
+  const button = actionButton(label, action, id, extraClass);
+  button.dataset.backupAction = action;
+  delete button.dataset.action;
+  return button;
+}
+
+function renderBackups() {
+  const info = state.backups;
+  const body = qs('backups-body');
+  if (!body) return;
+
+  if (!info) {
+    setText('backup-count', '–');
+    setText('backup-schedule', '–');
+    setText('backup-schedule-hint', 'unavailable');
+    setText('backup-retention', '–');
+    setText('backup-latest', '–');
+    setText('backup-latest-hint', 'no backup metadata');
+    setText('backups-summary', state.backupError || 'Backup service unavailable.');
+    body.textContent = '';
+    const row = document.createElement('tr');
+    const td = cell(row, state.backupError || 'Backup service unavailable.', 'hint');
+    td.colSpan = 5;
+    body.appendChild(row);
+    return;
+  }
+
+  const list = Array.isArray(info.backups) ? info.backups : [];
+  setText('backup-count', String(info.count ?? list.length));
+  setText('backup-schedule', info.enabled ? formatDuration((info.intervalMs || 0) / 1000) : 'manual');
+  setText(
+    'backup-schedule-hint',
+    info.enabled ? 'automatic backups enabled' : 'automatic backups disabled'
+  );
+  setText(
+    'backup-retention',
+    info.retentionDays ? `${info.retentionDays} days` : '–'
+  );
+  setText('backup-latest', info.latest ? formatDate(info.latest.createdAt) : 'none');
+  setText(
+    'backup-latest-hint',
+    info.latest
+      ? `${info.latest.filename} · ${formatBytes(info.latest.sizeBytes)}`
+      : 'no backups yet'
+  );
+  setText(
+    'backups-summary',
+    `${list.length} stored · retention ${info.retentionDays ?? '?'} days · ` +
+      (info.enabled ? 'scheduled' : 'manual')
+  );
+
+  body.textContent = '';
+  if (!list.length) {
+    const row = document.createElement('tr');
+    const td = cell(row, 'No backups yet. Create one above.', 'hint');
+    td.colSpan = 5;
+    body.appendChild(row);
+    return;
+  }
+
+  for (const backup of list) {
+    const row = document.createElement('tr');
+    cell(row, backup.filename, 'mono');
+    cell(row, formatDateTime(backup.createdAt), 'hint');
+    cell(row, formatBytes(backup.sizeBytes), 'mono');
+    cell(row, backup.reason || 'manual', 'hint');
+
+    const actions = document.createElement('td');
+    actions.className = 'row-actions';
+    const download = document.createElement('a');
+    download.className = 'btn btn-small btn-ghost';
+    download.href = `/api/backups/${backup.id}/download`;
+    download.textContent = 'Download';
+    actions.appendChild(download);
+    actions.appendChild(backupButton('Delete', 'delete', backup.id, 'btn-danger'));
+    row.appendChild(actions);
+    body.appendChild(row);
+  }
+}
+
+async function loadBackups() {
+  try {
+    const data = await api('/api/backups');
+    state.backups = data;
+    state.backupError = null;
+  } catch (err) {
+    if (err.status === 503) {
+      state.backups = null;
+      state.backupError = err.message;
+    } else {
+      throw err;
+    }
+  }
+  renderBackups();
+}
+
+async function onCreateBackup() {
+  const button = qs('create-backup');
+  if (button) button.disabled = true;
+
+  try {
+    const data = await api('/api/backups', { method: 'POST' });
+    toast(`Created backup ${data.backup.filename}`);
+    await Promise.allSettled([loadBackups(), loadAudit()]);
+  } catch (err) {
+    toast(err.message, 'bad');
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function onBackupAction(event) {
+  const button = event.target.closest('button[data-backup-action]');
+  if (!button || button.dataset.backupAction !== 'delete') return;
+
+  const id = Number(button.dataset.id);
+  const backup = state.backups?.backups?.find((entry) => entry.id === id);
+  if (!backup) return;
+
+  if (!window.confirm(`Delete backup "${backup.filename}"? This cannot be undone.`)) return;
+
+  button.disabled = true;
+  try {
+    await api(`/api/backups/${id}`, { method: 'DELETE' });
+    toast(`Deleted backup ${backup.filename}`);
+    await Promise.allSettled([loadBackups(), loadAudit()]);
+  } catch (err) {
+    toast(err.message, 'bad');
+  } finally {
+    if (button.isConnected) button.disabled = false;
+  }
+}
+
 function niceCeiling(value) {
   if (!Number.isFinite(value) || value <= 0) return 1;
   const exponent = Math.floor(Math.log10(value));
@@ -966,7 +1313,14 @@ function toast(message, tone = 'ok') {
 async function refreshAll() {
   const button = qs('refresh-now');
   if (button) button.disabled = true;
-  await Promise.allSettled([refreshStatus(), refreshMonitor(), loadUsers(), loadAudit()]);
+  await Promise.allSettled([
+    refreshStatus(),
+    refreshMonitor(),
+    loadUsers(),
+    loadAudit(),
+    loadAnalytics(),
+    loadBackups(),
+  ]);
   if (button) button.disabled = false;
 }
 
@@ -1001,6 +1355,18 @@ function bindEvents() {
   qs('refresh-now')?.addEventListener('click', refreshAll);
   qs('refresh-users')?.addEventListener('click', () => loadUsers().catch((err) => toast(err.message, 'bad')));
   qs('refresh-audit')?.addEventListener('click', () => loadAudit().catch((err) => toast(err.message, 'bad')));
+  qs('refresh-analytics')?.addEventListener('click', () =>
+    loadAnalytics().catch((err) => toast(err.message, 'bad'))
+  );
+  qs('refresh-backups')?.addEventListener('click', () =>
+    loadBackups().catch((err) => toast(err.message, 'bad'))
+  );
+  qs('analytics-range')?.addEventListener('change', (event) => {
+    state.analyticsRange = event.target.value;
+    loadAnalytics().catch((err) => toast(err.message, 'bad'));
+  });
+  qs('create-backup')?.addEventListener('click', onCreateBackup);
+  qs('backups-body')?.addEventListener('click', onBackupAction);
 
   for (const id of ['close-token', 'done-token']) qs(id)?.addEventListener('click', () => closeModal('token-panel'));
   for (const id of ['close-note', 'cancel-note']) qs(id)?.addEventListener('click', () => closeModal('note-panel'));

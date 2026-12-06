@@ -12,7 +12,7 @@ const js = fs.readFileSync(path.join(DASHBOARD_DIR, 'app.js'), 'utf8');
 const css = fs.readFileSync(path.join(DASHBOARD_DIR, 'style.css'), 'utf8');
 
 test('dashboard exposes routed views and core panels', () => {
-  for (const view of ['overview', 'traffic', 'users', 'activity']) {
+  for (const view of ['overview', 'traffic', 'analytics', 'users', 'activity', 'backups']) {
     assert.match(html, new RegExp(`id="view-${view}"`));
     assert.match(html, new RegExp(`data-view-link="${view}"`));
   }
@@ -22,6 +22,12 @@ test('dashboard exposes routed views and core panels', () => {
     'connections-body',
     'protocol-body',
     'user-traffic-body',
+    'history-chart',
+    'history-user-body',
+    'history-protocol-body',
+    'analytics-range',
+    'backups-body',
+    'create-backup',
     'users-body',
     'audit-body',
     'token-panel',

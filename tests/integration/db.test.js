@@ -28,7 +28,14 @@ test('migrations apply once, are idempotent and enable WAL', (t) => {
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
     .all()
     .map((row) => row.name);
-  for (const table of ['app_meta', 'audit_log', 'config', 'schema_migrations']) {
+  for (const table of [
+    'app_meta',
+    'audit_log',
+    'backups',
+    'config',
+    'schema_migrations',
+    'traffic_samples',
+  ]) {
     assert.ok(tables.includes(table), `missing table ${table}`);
   }
 

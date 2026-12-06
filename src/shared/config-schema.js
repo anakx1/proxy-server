@@ -37,6 +37,20 @@ const DEFAULTS = Object.freeze({
     level: 'info',
     file: '',
   },
+  history: {
+    enabled: true,
+    sampleIntervalMs: 60_000,
+    retentionDays: 30,
+  },
+  retention: {
+    auditDays: 90,
+  },
+  backups: {
+    enabled: true,
+    directory: 'data/backups',
+    intervalMs: 24 * 60 * 60 * 1000,
+    retentionDays: 30,
+  },
   security: {
     allowLan: false,
     allowOpenProxy: false,
@@ -186,6 +200,15 @@ function validateConfig(input = {}, { platform = false } = {}) {
   const logCfg = expectObject(merged.logging, 'logging');
   expectKnownKeys(logCfg, ['level', 'file'], 'logging');
 
+  const historyCfg = expectObject(merged.history, 'history');
+  expectKnownKeys(historyCfg, ['enabled', 'sampleIntervalMs', 'retentionDays'], 'history');
+
+  const retentionCfg = expectObject(merged.retention, 'retention');
+  expectKnownKeys(retentionCfg, ['auditDays'], 'retention');
+
+  const backupsCfg = expectObject(merged.backups, 'backups');
+  expectKnownKeys(backupsCfg, ['enabled', 'directory', 'intervalMs', 'retentionDays'], 'backups');
+
   const secCfg = expectObject(merged.security, 'security');
   expectKnownKeys(secCfg, ['allowLan', 'allowOpenProxy'], 'security');
 
@@ -269,6 +292,35 @@ function validateConfig(input = {}, { platform = false } = {}) {
     logging: {
       level: expectString(logCfg.level, 'logging.level'),
       file: expectString(logCfg.file, 'logging.file', { allowEmpty: true }),
+    },
+    history: {
+      enabled: expectBoolean(historyCfg.enabled, 'history.enabled'),
+      sampleIntervalMs: expectInteger(historyCfg.sampleIntervalMs, 'history.sampleIntervalMs', {
+        min: 1000,
+        max: 3_600_000,
+      }),
+      retentionDays: expectInteger(historyCfg.retentionDays, 'history.retentionDays', {
+        min: 1,
+        max: 3650,
+      }),
+    },
+    retention: {
+      auditDays: expectInteger(retentionCfg.auditDays, 'retention.auditDays', {
+        min: 1,
+        max: 3650,
+      }),
+    },
+    backups: {
+      enabled: expectBoolean(backupsCfg.enabled, 'backups.enabled'),
+      directory: expectString(backupsCfg.directory, 'backups.directory'),
+      intervalMs: expectInteger(backupsCfg.intervalMs, 'backups.intervalMs', {
+        min: 60 * 60 * 1000,
+        max: 30 * 24 * 60 * 60 * 1000,
+      }),
+      retentionDays: expectInteger(backupsCfg.retentionDays, 'backups.retentionDays', {
+        min: 1,
+        max: 3650,
+      }),
     },
     security: {
       allowLan: expectBoolean(secCfg.allowLan, 'security.allowLan'),

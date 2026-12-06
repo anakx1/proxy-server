@@ -38,9 +38,9 @@ Newline-delimited JSON over `run/control.sock`.
   as the first message: `{"type":"auth","token":"…"}`. Wrong tokens are dropped.
 - `proxyd` → `controld`:
   - `hello` (pid, start time) once after authentication;
-  - `snapshot` every second: live connection entries, aggregate and
-    per-protocol/per-user byte totals, bandwidth rates/history, limiter
-    active/banned/rejection counters, enabled engine addresses, health;
+  - `snapshot` every second: live connection entries, aggregate and cumulative
+    per-protocol/per-user byte and connection totals, bandwidth rates/history,
+    limiter active/banned/rejection counters, enabled engine addresses, health;
   - `result` responses to commands.
 - `controld` → `proxyd`:
   - `welcome`;
@@ -130,7 +130,8 @@ Every HTTP request, CONNECT tunnel and SOCKS5 tunnel adds an entry to
 - active entries show protocol, user, client IP, destination, age and live byte
   deltas;
 - when an entry closes (or is evicted at the 2,000-entry cap) its final deltas
-  are folded into process-lifetime completed totals;
+  are folded into process-lifetime completed totals and cumulative
+  per-protocol/per-user maps;
 - each snapshot sums active and completed bytes, computes up/down bytes/second
   from the previous sample, and keeps the last 60 rate samples;
 - aggregate per-protocol and per-user active byte totals are included; the
@@ -140,8 +141,53 @@ Every HTTP request, CONNECT tunnel and SOCKS5 tunnel adds an entry to
 `/api/monitor` endpoint exposes the live entries, per-protocol/per-user maps,
 rates and history, and the dashboard renders the bandwidth card and live traffic
 table from it. Both endpoints read the latest cached IPC snapshot, so monitoring
-never delays a proxy connection. Rates and totals reset when `proxyd` restarts;
-durable history and analytics are Phase 7.
+never delays a proxy connection. Live rates and totals reset when `proxyd`
+restarts; durable history is sampled into SQLite by `controld`.
+
+## Durable history and analytics
+
+`controld` samples the latest IPC snapshot every `history.sampleIntervalMs`
+(default 60 s) and stores one row in `traffic_samples`. The row contains the
+cumulative counters for diagnostics plus the non-negative deltas used by
+analytics:
+
+- global upload/download bytes and connection count;
+- active and peak connection counts;
+- compact per-protocol and per-user delta maps.
+
+`proxyd` exposes `registry.startedAt`. If that value changes, `controld` treats
+the sample as the first of a new proxy run and uses the current cumulative values
+as the delta instead of subtracting the previous run's totals. This makes proxy
+restarts safe and avoids artificial negative traffic. Cumulative per-user and
+per-protocol maps are persisted with each sample, so a restarted `controld`
+resumes from the last saved counters even when proxyd has stayed up.
+
+`GET /api/analytics?range=1h|24h|7d|30d` sums the stored deltas, fills empty time
+buckets so charts stay continuous, and returns bounded per-user/per-protocol
+breakdowns. The dashboard renders durable totals, a bucket chart and user/protocol
+tables. `history.retentionDays` and `retention.auditDays` are enforced at startup
+and every 15 minutes; expired admin sessions are purged by the same maintenance
+task.
+
+## Backups and recovery
+
+`controld` owns the database handle and uses SQLite's online backup API through
+`src/db/backup.js`. This is WAL-safe and does not stop proxyd traffic. Backup
+metadata (filename, size, SHA-256, timestamp, reason) is stored in the `backups`
+table while the file lives under `backups.directory` (directory `0700`, files
+`0600`).
+
+- Manual backups: dashboard or `POST /api/backups`.
+- Scheduled backups: every `backups.intervalMs`; startup catch-up runs after the
+  process settles if the latest backup is older than the interval.
+- Retention: `backups.retentionDays` prunes metadata and files at startup and
+  during maintenance.
+- Download: `GET /api/backups/:id/download` streams the file as an attachment.
+- Delete: `DELETE /api/backups/:id` requires CSRF and removes both file and row.
+
+Restore is manual: stop the platform, remove `proxy.db`, `proxy.db-wal` and
+`proxy.db-shm`, replace the database with the selected backup, and restart.
+Restoring while `controld` is running is not supported.
 
 ## Dashboard UI
 
@@ -149,11 +195,14 @@ durable history and analytics are Phase 7.
 static assets by `controld`. It is available only after an admin session is
 established and is currently bound to loopback.
 
-- Hash routes select Overview, Traffic, Users and Activity without full page
-  reloads; no proxy or database connection is touched when switching views.
+- Hash routes select Overview, Traffic, Analytics, Users, Activity and Backups
+  without full page reloads; no proxy connection is touched when switching views.
 - `/api/status` and `/api/monitor` are polled every three seconds while the page
-  is visible. The monitor view renders the last 60 bandwidth samples as an SVG
-  path, and the table/protocol/user views all come from the cached IPC snapshot.
+  is visible. The Traffic view renders the last 60 live bandwidth samples as an
+  SVG path, and its tables come from the cached IPC snapshot.
+- Analytics fetches a selected durable range (`1h`, `24h`, `7d`, `30d`) and draws
+  the stored bucket series. Backups can be created, downloaded and deleted from
+  the dashboard; the list shows schedule, retention and latest backup metadata.
 - Users are managed through the existing admin API (`GET/POST/PATCH/DELETE
   /api/users` and token rotation); notes are edited in a modal and new tokens are
   shown once. Activity is read through `/api/audit?limit=100` and filtered
@@ -161,8 +210,9 @@ established and is currently bound to loopback.
 - The UI uses only same-origin CSS and JavaScript and builds DOM nodes with
   `textContent`, so it works with the Helmet CSP and does not introduce an
   external asset or HTML-injection path.
-- Polling users/audit is deliberately non-aggressive: those lists refresh on
-  load, manual refresh and after mutations, while status/monitor stay live.
+- Polling users/audit/analytics/backups is deliberately non-aggressive: those
+  lists refresh on load, view navigation, manual refresh and after mutations,
+  while status/monitor stay live.
 
 ## Configuration
 
@@ -201,6 +251,11 @@ Phase 2 adds `users` (proxy users + token hashes), `admin_users` (scrypt
 passwords) and `sessions` (hashed session tokens, expiry, idle tracking). The
 setup-token hash, CSRF secret and auth revision live in `app_meta`.
 
+Phase 7 adds `traffic_samples` (timestamped cumulative counters, delta columns
+and compact delta/cumulative per-protocol/per-user JSON maps) and `backups`
+(filename, size, SHA-256, creation time and reason). Both have indexes for
+retention and listing.
+
 ## Module responsibilities
 
 | Path | Responsibility |
@@ -223,10 +278,13 @@ setup-token hash, CSRF secret and auth revision live in `app_meta`.
 | `src/control/ipc.js` | Unix-socket server/client, token auth, snapshots, auth-state, commands |
 | `src/control/server.js` | Express API, helmet, cookie-gated pages, static dashboard |
 | `src/control/middleware.js` | Session, CSRF, Origin checks, async wrapper |
-| `src/control/routes/` | Setup/login/session and user management endpoints |
-| `src/dashboard/public/` | Hash-routed dashboard, bandwidth chart, user/activity views, login/setup pages |
+| `src/control/history.js` | Durable traffic sampling, delta calculation, restart detection |
+| `src/control/backups.js` | Online backup creation, scheduling, retention, file operations |
+| `src/control/maintenance.js` | Traffic/audit retention sweep |
+| `src/control/routes/` | Setup/login/session, users, analytics and backups endpoints |
+| `src/dashboard/public/` | Hash-routed dashboard, live/durable charts, user/activity/backup views, login/setup pages |
 | `src/db/connection.js` | Open/pragmas/migrations/transactions |
-| `src/db/repositories/` | Users, admins, sessions, audit, meta |
+| `src/db/repositories/` | Users, admins, sessions, audit, meta, traffic, backups |
 | `src/db/backup.js` | Online backup + checksum |
 | `src/config/loader.js` | File + env merging, path resolution |
 | `src/shared/config-schema.js` | Defaults, validation, startup guards |
@@ -295,3 +353,14 @@ setup-token hash, CSRF secret and auth revision live in `app_meta`.
 - Polling and UI interactions never block or restart proxy tunnels: ✅
 - No external assets; responsive layout for phone and desktop: ✅
 - Test suite green: ✅ 96/96
+
+## Phase 7 exit criteria
+
+- `controld` samples cumulative proxyd counters into durable `traffic_samples`: ✅
+- Proxy restarts produce safe fresh deltas rather than negative spikes: ✅
+- Analytics API aggregates 1 h/24 h/7 d/30 d buckets and per-user/protocol totals: ✅
+- Traffic and audit retention are enforced at startup and periodically: ✅
+- Manual and scheduled online backups work under WAL without stopping proxyd: ✅
+- Backup metadata, checksums, download, deletion and retention pruning work: ✅
+- Dashboard exposes durable Analytics and Backups views: ✅
+- Test suite green: ✅ 103/103

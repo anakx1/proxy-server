@@ -25,6 +25,9 @@ const { DestinationPolicy } = require('./proxy/policy');
 const { ProxyLimits } = require('./proxy/limits');
 const { ControlIpcServer, ProxyIpcClient } = require('./control/ipc');
 const { createControlServer } = require('./control/server');
+const { TrafficHistory } = require('./control/history');
+const { BackupManager } = require('./control/backups');
+const { pruneHistoricalData } = require('./control/maintenance');
 const { ProxyAuthState } = require('./auth/proxy-auth');
 const { buildAuthState } = require('./auth/state');
 const { getCsrfSecret } = require('./auth/csrf');
@@ -193,6 +196,8 @@ async function runControld() {
   const db = openDatabase(config.database.path, { logger });
   let ipc;
   let control;
+  let history;
+  let backups;
   let maintenance;
 
   try {
@@ -202,6 +207,16 @@ async function runControld() {
       { applied: result.applied.length, skipped: result.skipped.length },
       'database ready'
     );
+
+    try {
+      const cleaned = pruneHistoricalData(db, {
+        trafficRetentionDays: config.history.retentionDays,
+        auditRetentionDays: config.retention.auditDays,
+      });
+      logger.info(cleaned, 'retention sweep complete');
+    } catch (err) {
+      logger.warn({ err }, 'startup retention sweep failed');
+    }
 
     const csrfSecret = getCsrfSecret(db);
     const throttle = new LoginThrottle();
@@ -215,7 +230,36 @@ async function runControld() {
     });
     await ipc.start();
 
-    control = createControlServer({ config, logger, db, ipc, csrfSecret, throttle });
+    history = new TrafficHistory({
+      db,
+      ipc,
+      logger,
+      enabled: config.history.enabled,
+      sampleIntervalMs: config.history.sampleIntervalMs,
+      retentionDays: config.history.retentionDays,
+    });
+    history.start();
+
+    backups = new BackupManager({
+      db,
+      logger,
+      enabled: config.backups.enabled,
+      directory: config.backups.directory,
+      intervalMs: config.backups.intervalMs,
+      retentionDays: config.backups.retentionDays,
+    });
+    backups.prune();
+    backups.start();
+
+    control = createControlServer({
+      config,
+      logger,
+      db,
+      ipc,
+      csrfSecret,
+      throttle,
+      backupManager: backups,
+    });
     const address = await control.start();
     logger.info({ host: address.address, port: address.port }, 'control plane listening');
 
@@ -238,6 +282,12 @@ async function runControld() {
       try {
         purgeExpiredSessions(db);
         throttle.prune();
+        const cleaned = pruneHistoricalData(db, {
+          trafficRetentionDays: config.history.retentionDays,
+          auditRetentionDays: config.retention.auditDays,
+        });
+        const prunedBackups = backups.prune();
+        logger.debug({ cleaned, prunedBackups }, 'maintenance complete');
       } catch (err) {
         logger.warn({ err }, 'maintenance task failed');
       }
@@ -245,6 +295,9 @@ async function runControld() {
     if (typeof maintenance.unref === 'function') maintenance.unref();
   } catch (err) {
     logger.fatal({ err }, 'controld failed to start');
+    if (history) history.stop();
+    if (backups) backups.stop();
+    await Promise.allSettled([control?.stop?.(), ipc?.stop?.()].filter(Boolean));
     try {
       closeDatabase(db);
     } catch {
@@ -261,6 +314,8 @@ async function runControld() {
   installShutdown(async (signal) => {
     logger.info({ signal }, 'stopping controld');
     if (maintenance) clearInterval(maintenance);
+    if (history) history.stop();
+    if (backups) backups.stop();
     if (control) await control.stop();
     if (ipc) await ipc.stop();
     closeDatabase(db);

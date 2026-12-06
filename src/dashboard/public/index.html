@@ -34,6 +34,15 @@
             </svg>
             <span>Traffic</span>
           </a>
+          <a class="nav-link" href="#analytics" data-view-link="analytics">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 20V10" />
+              <path d="M10 20V4" />
+              <path d="M16 20v-7" />
+              <path d="M22 20H2" />
+            </svg>
+            <span>Analytics</span>
+          </a>
           <a class="nav-link" href="#users" data-view-link="users">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="9" cy="8" r="3.5" />
@@ -51,6 +60,14 @@
             </svg>
             <span>Activity</span>
           </a>
+          <a class="nav-link" href="#backups" data-view-link="backups">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <ellipse cx="12" cy="5" rx="8" ry="3" />
+              <path d="M4 5v6c0 1.7 3.6 3 8 3s8-1.3 8-3V5" />
+              <path d="M4 11v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" />
+            </svg>
+            <span>Backups</span>
+          </a>
         </nav>
 
         <div class="side-card">
@@ -58,7 +75,7 @@
             <span class="dot"></span>
             <span id="side-live-text">connecting…</span>
           </div>
-          <p class="side-meta" id="side-version">v0.6.0 · phase 6</p>
+          <p class="side-meta" id="side-version">v0.7.0 · phase 7</p>
           <p class="side-meta">Loopback only</p>
         </div>
 
@@ -83,7 +100,7 @@
       <main class="main">
         <header class="page-head">
           <div class="page-heading">
-            <p class="eyebrow" id="page-eyebrow">Phase 6 · Operations console</p>
+            <p class="eyebrow" id="page-eyebrow">Phase 7 · Operations console</p>
             <h1 id="page-title">Overview</h1>
             <p class="lede" id="page-subtitle">A live view of the control plane, proxy engines and traffic.</p>
           </div>
@@ -323,6 +340,104 @@
           </div>
         </section>
 
+        <section id="view-analytics" class="view" data-view="analytics" hidden>
+          <div class="metric-grid" aria-label="Durable traffic summary">
+            <article class="metric-card">
+              <span class="metric-label">Total transferred</span>
+              <strong class="metric-value" id="history-total">–</strong>
+              <span class="metric-hint" id="history-total-hint">persisted samples</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Download</span>
+              <strong class="metric-value ok" id="history-down">–</strong>
+              <span class="metric-hint" id="history-down-hint">in selected range</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Upload</span>
+              <strong class="metric-value accent-text" id="history-up">–</strong>
+              <span class="metric-hint" id="history-up-hint">in selected range</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Connections</span>
+              <strong class="metric-value" id="history-connections">–</strong>
+              <span class="metric-hint" id="history-connections-hint">completed + accepted</span>
+            </article>
+          </div>
+
+          <section class="panel" aria-labelledby="history-chart-title">
+            <div class="panel-head">
+              <div>
+                <h2 id="history-chart-title">Durable traffic</h2>
+                <p class="hint" id="history-policy">Loading retention policy…</p>
+              </div>
+              <div class="filter-group">
+                <label class="sr-only" for="analytics-range">Analytics range</label>
+                <select id="analytics-range" class="filter-input">
+                  <option value="1h">Last 1 hour</option>
+                  <option value="24h" selected>Last 24 hours</option>
+                  <option value="7d">Last 7 days</option>
+                  <option value="30d">Last 30 days</option>
+                </select>
+                <button id="refresh-analytics" class="btn btn-ghost" type="button">Refresh</button>
+              </div>
+            </div>
+            <div class="chart-wrap">
+              <svg id="history-chart" class="chart" viewBox="0 0 760 240" role="img" aria-label="Durable download and upload traffic">
+                <g id="history-chart-grid"></g>
+                <path id="history-chart-down-area" class="chart-area"></path>
+                <polyline id="history-chart-down-line" class="chart-line chart-line-down"></polyline>
+                <polyline id="history-chart-up-line" class="chart-line chart-line-up"></polyline>
+              </svg>
+              <p id="history-chart-empty" class="chart-empty" hidden>No durable traffic samples yet.</p>
+            </div>
+            <div class="chart-legend">
+              <span><i class="legend-dot down"></i>Download <strong id="history-down-current">–</strong></span>
+              <span><i class="legend-dot up"></i>Upload <strong id="history-up-current">–</strong></span>
+              <span class="hint" id="history-chart-window"></span>
+            </div>
+          </section>
+
+          <div class="split-grid">
+            <section class="panel" aria-labelledby="history-user-title">
+              <div class="panel-head">
+                <div>
+                  <h2 id="history-user-title">Durable traffic by user</h2>
+                  <p class="hint" id="history-user-summary">loading…</p>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th>User</th><th>Connections</th><th>Up</th><th>Down</th></tr>
+                  </thead>
+                  <tbody id="history-user-body">
+                    <tr><td colspan="4" class="hint">loading…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section class="panel" aria-labelledby="history-protocol-title">
+              <div class="panel-head">
+                <div>
+                  <h2 id="history-protocol-title">Durable traffic by protocol</h2>
+                  <p class="hint" id="history-protocol-summary">loading…</p>
+                </div>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr><th>Protocol</th><th>Connections</th><th>Up</th><th>Down</th></tr>
+                  </thead>
+                  <tbody id="history-protocol-body">
+                    <tr><td colspan="4" class="hint">loading…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          </div>
+        </section>
+
         <section id="view-users" class="view" data-view="users" hidden>
           <div class="metric-grid compact" aria-label="Proxy user summary">
             <article class="metric-card">
@@ -422,6 +537,60 @@
                 </thead>
                 <tbody id="audit-body">
                   <tr><td colspan="6" class="hint">loading…</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </section>
+
+        <section id="view-backups" class="view" data-view="backups" hidden>
+          <div class="metric-grid compact" aria-label="Backup summary">
+            <article class="metric-card">
+              <span class="metric-label">Stored backups</span>
+              <strong class="metric-value" id="backup-count">–</strong>
+              <span class="metric-hint">metadata tracked in SQLite</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Schedule</span>
+              <strong class="metric-value" id="backup-schedule">–</strong>
+              <span class="metric-hint" id="backup-schedule-hint">automatic backups</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Retention</span>
+              <strong class="metric-value" id="backup-retention">–</strong>
+              <span class="metric-hint">expired files are pruned</span>
+            </article>
+            <article class="metric-card">
+              <span class="metric-label">Latest backup</span>
+              <strong class="metric-value ok" id="backup-latest">–</strong>
+              <span class="metric-hint" id="backup-latest-hint">no backups yet</span>
+            </article>
+          </div>
+
+          <section class="panel" aria-labelledby="backup-list-title">
+            <div class="panel-head">
+              <div>
+                <h2 id="backup-list-title">Database backups</h2>
+                <p class="hint" id="backups-summary">loading…</p>
+              </div>
+              <div class="filter-group">
+                <button id="create-backup" class="btn" type="button">Create backup</button>
+                <button id="refresh-backups" class="btn btn-ghost" type="button">Refresh</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>File</th>
+                    <th>Created</th>
+                    <th>Size</th>
+                    <th>Reason</th>
+                    <th class="actions-col">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="backups-body">
+                  <tr><td colspan="5" class="hint">loading…</td></tr>
                 </tbody>
               </table>
             </div>

@@ -47,6 +47,16 @@ test('registry tracks live bytes, totals, per-protocol/user data and bandwidth',
   });
   assert.equal(snapshot.totals.bytesUp, 0);
   assert.equal(snapshot.totals.bytesDown, 0);
+  assert.deepEqual(snapshot.totals.byProtocol.http, {
+    connections: 1,
+    bytesUp: 0,
+    bytesDown: 0,
+  });
+  assert.deepEqual(snapshot.totals.byUser.phone, {
+    connections: 2,
+    bytesUp: 0,
+    bytesDown: 0,
+  });
   assert.equal(snapshot.bandwidth.upBps, 0);
   assert.equal(snapshot.bandwidth.downBps, 0);
 
@@ -82,6 +92,16 @@ test('registry tracks live bytes, totals, per-protocol/user data and bandwidth',
   assert.equal(snapshot.totals.bytesDown, 600);
   assert.equal(snapshot.totals.completedBytesUp, 500);
   assert.equal(snapshot.totals.completedBytesDown, 500);
+  assert.deepEqual(snapshot.totals.byProtocol.http, {
+    connections: 1,
+    bytesUp: 500,
+    bytesDown: 500,
+  });
+  assert.deepEqual(snapshot.totals.byUser.phone, {
+    connections: 2,
+    bytesUp: 600,
+    bytesDown: 600,
+  });
   assert.equal(snapshot.bandwidth.upBps, 0);
   assert.equal(snapshot.bandwidth.downBps, 0);
 

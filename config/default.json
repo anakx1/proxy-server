@@ -29,6 +29,20 @@
     "level": "info",
     "file": ""
   },
+  "history": {
+    "enabled": true,
+    "sampleIntervalMs": 60000,
+    "retentionDays": 30
+  },
+  "retention": {
+    "auditDays": 90
+  },
+  "backups": {
+    "enabled": true,
+    "directory": "data/backups",
+    "intervalMs": 86400000,
+    "retentionDays": 30
+  },
   "security": {
     "allowLan": false,
     "allowOpenProxy": false

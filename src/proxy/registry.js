@@ -19,6 +19,8 @@ class ConnectionRegistry {
     this.peakConnections = 0;
     this.completedBytesUp = 0;
     this.completedBytesDown = 0;
+    this.completedByProtocol = new Map();
+    this.completedByUser = new Map();
     this.lastSample = null;
     this.history = [];
     this.startedAt = now();
@@ -63,6 +65,8 @@ class ConnectionRegistry {
     const bytes = connectionBytes(record);
     this.completedBytesUp += bytes.bytesUp;
     this.completedBytesDown += bytes.bytesDown;
+    addUsage(this.completedByProtocol, record.protocol || 'http', bytes);
+    addUsage(this.completedByUser, record.user || 'anonymous', bytes);
     this.entries.delete(id);
     return true;
   }
@@ -78,6 +82,8 @@ class ConnectionRegistry {
     let activeDown = 0;
     const protocols = {};
     const byUser = {};
+    const cumulativeProtocols = cloneUsageMap(this.completedByProtocol);
+    const cumulativeUsers = cloneUsageMap(this.completedByUser);
 
     for (const record of this.entries.values()) {
       const bytes = connectionBytes(record);
@@ -101,6 +107,9 @@ class ConnectionRegistry {
       userStats.bytesUp += bytes.bytesUp;
       userStats.bytesDown += bytes.bytesDown;
       byUser[user] = userStats;
+
+      addUsage(cumulativeProtocols, protocol, bytes);
+      addUsage(cumulativeUsers, user, bytes);
 
       all.push({
         id: record.id,
@@ -160,6 +169,8 @@ class ConnectionRegistry {
         completedBytesUp: this.completedBytesUp,
         completedBytesDown: this.completedBytesDown,
         connections: this.totalSeen,
+        byProtocol: usageMapToObject(cumulativeProtocols),
+        byUser: usageMapToObject(cumulativeUsers),
       },
       bandwidth: {
         upBps: Math.round(upBps),
@@ -171,6 +182,26 @@ class ConnectionRegistry {
       entries: all.slice(-limit),
     };
   }
+}
+
+function addUsage(map, name, bytes) {
+  const usage = map.get(name) || { connections: 0, bytesUp: 0, bytesDown: 0 };
+  usage.connections += 1;
+  usage.bytesUp += bytes.bytesUp;
+  usage.bytesDown += bytes.bytesDown;
+  map.set(name, usage);
+}
+
+function cloneUsageMap(map) {
+  const copy = new Map();
+  for (const [name, usage] of map) copy.set(name, { ...usage });
+  return copy;
+}
+
+function usageMapToObject(map) {
+  const out = {};
+  for (const [name, usage] of map) out[name] = { ...usage };
+  return out;
 }
 
 function connectionBytes(record) {

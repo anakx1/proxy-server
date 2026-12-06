@@ -46,7 +46,8 @@ a:hover {
 }
 
 button,
-input {
+input,
+select {
   font: inherit;
 }
 
@@ -66,6 +67,7 @@ input {
   gap: 1.4rem;
   height: 100vh;
   padding: 1.3rem 1rem;
+  overflow-y: auto;
   border-right: 1px solid var(--border-soft);
   background: rgba(10, 15, 22, 0.72);
   backdrop-filter: blur(14px);
@@ -838,7 +840,8 @@ label {
   font-size: 0.82rem;
 }
 
-input {
+input,
+select {
   width: 100%;
   border: 1px solid var(--border);
   border-radius: 8px;
@@ -848,12 +851,20 @@ input {
   font: inherit;
 }
 
-input:focus {
+input:focus,
+select:focus {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
 
+select.filter-input {
+  cursor: pointer;
+}
+
 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: 1px solid transparent;
   border-radius: 8px;
   padding: 0.55rem 0.9rem;
@@ -863,10 +874,12 @@ input:focus {
   font-size: 0.84rem;
   font-weight: 650;
   cursor: pointer;
+  text-decoration: none;
 }
 
 .btn:hover {
   filter: brightness(1.08);
+  text-decoration: none;
 }
 
 .btn:disabled {
