@@ -1,17 +1,21 @@
 {
   "name": "proxy-server",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "private": true,
   "description": "Personal Proxy Management Platform: HTTP/HTTPS forward proxy, SOCKS5, dashboard and monitoring",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
     "start:platform": "node src/index.js supervisor",
+    "start:background": "bash scripts/start.sh",
+    "stop:background": "bash scripts/stop.sh",
     "start:proxy": "node src/index.js proxyd",
     "start:control": "node src/index.js controld",
     "migrate": "node src/index.js migrate",
-    "status": "node src/index.js status",
+    "status": "bash scripts/status.sh",
     "tls:init": "node scripts/tls-cert.js",
+    "termux:install": "node scripts/termux-install.js",
+    "termux:uninstall": "node scripts/termux-install.js --uninstall",
     "test": "node --test"
   },
   "engines": {

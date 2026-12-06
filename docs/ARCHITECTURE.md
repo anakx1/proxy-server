@@ -20,14 +20,59 @@ This split exists because `node:sqlite` is synchronous: a database query inside
 the proxy process would block every tunnel. It also means the dashboard can be
 restarted or upgraded without dropping proxy connections.
 
+On Termux, the supervisor is started by `scripts/start.sh` (manual) or by the
+Termux:Boot hook installed as `~/.termux/boot/proxy-server`
+(`npm run termux:install`). The supervisor acquires the Android wake lock while
+it runs and releases it during a normal shutdown.
+
 Failure behavior:
 
 | Failure | Effect |
 |---|---|
 | `controld` dies | Proxy keeps serving with the last auth snapshot; dashboard unavailable; snapshots dropped |
 | `proxyd` dies | Dashboard shows disconnected; supervisor restarts it |
-| Supervisor dies | Both children receive nothing; `stop.sh` cleans up; restart with `start.sh` |
+| Supervisor dies | Children are orphaned but may keep serving; `stop.sh` cleans them up and releases a stale wake lock; `start.sh` also stops PIDs recorded by the dead supervisor |
+| Android kills Termux | No process remains awake; the next reboot runs the Termux:Boot hook |
 | Database locked | `busy_timeout=5s`; writes are short and batched |
+
+## Termux deployment
+
+The deployment path is intentionally shell-and-Node only: no root, Docker,
+runit or native build step is required.
+
+```
+Termux:Boot
+└─ ~/.termux/boot/proxy-server        generated wrapper, mode 0700
+   └─ scripts/termux-boot.sh          boot environment + data/boot.log
+      └─ scripts/start.sh             validation, lock, log rotation, nohup
+         └─ scripts/supervisor.js     wake lock + child restart policy
+            ├─ controld
+            └─ proxyd
+```
+
+- `npm run termux:install` renders the boot wrapper with the repository's
+  absolute path and creates `data/platform.env` from
+  `config/platform.env.example` if missing. The wrapper is marked as managed so
+  a later installer run updates it, while an unmanaged file requires `--force`.
+- The boot hook exports the Termux prefix to `PATH`, loads the environment file,
+  and starts the platform without blocking the Termux:Boot runner. Boot failures
+  are recorded in `data/boot.log`.
+- `scripts/start.sh`, `scripts/stop.sh` and `scripts/status.sh` all load the same
+  environment file (default `data/platform.env`, override with
+  `PLATFORM_ENV_FILE`). `npm run status` uses this wrapper so it probes the
+  configured port and TLS scheme.
+- `flock` serializes concurrent start/stop invocations when available. The
+  supervisor deliberately does not inherit the lock descriptor.
+- Startup stops any children recorded by a dead supervisor, validates the
+  effective configuration and TLS material, then detaches. Logs rotate to one
+  previous file when they exceed `PLATFORM_LOG_MAX_BYTES` (default 5 MiB).
+- `src/platform/termux.js` detects Termux and manages `termux-wake-lock` /
+  `termux-wake-unlock`. `TERMUX_WAKE_LOCK=false` disables it. The boot hook
+  acquires the lock before handing off, the supervisor repeats the idempotent
+  command, and the supervisor releases it on normal shutdown. `stop.sh` unlocks
+  after a forced stop.
+- A supervisor killed by Android cannot restart itself. Termux:Boot starts it
+  again after a reboot; otherwise run `scripts/start.sh`.
 
 ## IPC protocol
 
@@ -262,6 +307,19 @@ Precedence: built-in defaults → `config/default.json` → environment variable
 Relative paths resolve against the project root. Validation is strict (unknown
 keys fail) and returns a deep-frozen object.
 
+On Termux, the lifecycle scripts source `data/platform.env` (or
+`PLATFORM_ENV_FILE`) before starting Node, so variables in that file become the
+environment-variable layer. Direct invocations such as
+`npm run start:platform` and `node src/index.js supervisor` do not read it.
+Deployment-only variables:
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `TERMUX_WAKE_LOCK` | `true` | Acquire `termux-wake-lock` while the supervisor runs |
+| `PLATFORM_ENV_FILE` | `data/platform.env` | Environment file sourced by start/stop/status/boot |
+| `PLATFORM_LOG_MAX_BYTES` | `5242880` | Rotate `supervisor.log`/`boot.log` at startup above this size |
+| `NODE_BIN` | `node` | Node.js binary used by the shell scripts |
+
 Safety guards run at startup:
 
 1. Non-loopback proxy bind requires `security.allowLan=true`.
@@ -333,6 +391,13 @@ retention and listing.
 | `src/config/loader.js` | File + env merging, path resolution |
 | `src/shared/config-schema.js` | Defaults, validation, startup guards |
 | `src/logging/logger.js` | pino JSON logger with credential redaction |
+| `src/platform/termux.js` | Termux detection and wake-lock acquire/release manager |
+| `scripts/supervisor.js` | Child restart policy, runtime PID files and wake-lock ownership |
+| `scripts/start.sh` | Background lifecycle lock, config validation, log rotation and start |
+| `scripts/stop.sh` | Graceful shutdown, orphan cleanup and wake-lock fallback |
+| `scripts/status.sh` | Status CLI using the same environment file as the service |
+| `scripts/termux-boot.sh` | Termux:Boot entrypoint and `data/boot.log` |
+| `scripts/termux-install.js` | Managed Termux:Boot wrapper and deployment env installer |
 
 ## Phase 1 exit criteria
 
@@ -419,3 +484,15 @@ retention and listing.
 - Login lockouts create durable audit events; transport state is exposed in status: ✅
 - Loopback HTTP remains the default; existing admin/proxy auth behavior is preserved: ✅
 - Test suite green: ✅ 115/115
+
+## Phase 9 exit criteria
+
+- A managed Termux:Boot hook starts the platform after Android boot: ✅
+- The installer creates a private environment file and refuses to replace an unmanaged hook: ✅
+- The supervisor acquires `termux-wake-lock` and releases it on clean shutdown: ✅
+- A forced stop releases a stale wake lock; `TERMUX_WAKE_LOCK=false` opts out: ✅
+- Start/stop/status share `data/platform.env`; status probes the configured TLS/port: ✅
+- Concurrent lifecycle operations are serialized when `flock` is available: ✅
+- Boot/start failures are visible in logs; startup log rotation is bounded: ✅
+- No root, Docker, runit or native build dependency is required: ✅
+- Test suite green: ✅ 122/122

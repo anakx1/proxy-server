@@ -3,15 +3,17 @@
 A self-hosted proxy platform for Termux/Android (and any Node.js host), built in
 phases. Phase 0 was inspection and planning; **Phases 1 (foundation), 2
 (identity), 3 (destination policy), 4 (SOCKS5), 5 (live monitoring), 6
-(dashboard UI), 7 (history, analytics, retention, backups) and 8 (security
-hardening, dashboard TLS, remote access) are complete**.
+(dashboard UI), 7 (history, analytics, retention, backups), 8 (security
+hardening, dashboard TLS, remote access) and 9 (Termux deployment) are
+complete**.
 
 The proxy runs inside a two-process architecture with a control plane, SQLite
 persistence, IPC, structured logging, per-user proxy tokens, admin sessions,
 HTTP/HTTPS and SOCKS5 engines, destination validation/SSRF protection,
 connection limits, temporary bans, live and durable traffic analytics,
 scheduled online backups, optional dashboard TLS with loopback-safe remote
-access controls and a full operations dashboard.
+access controls, a full operations dashboard and a Termux:Boot deployment with
+automatic wake-lock handling.
 
 ## Status
 
@@ -26,10 +28,10 @@ access controls and a full operations dashboard.
 | 6 | Dashboard UI | ✅ **done** |
 | 7 | History, analytics, retention, backups | ✅ **done** |
 | 8 | Security hardening, dashboard TLS, remote access | ✅ **done** |
-| 9 | Termux deployment (boot, wake lock, supervisor) | next |
+| 9 | Termux deployment (boot, wake lock, supervisor) | ✅ **done** |
 
-Not implemented yet: Termux boot integration. SOCKS5 supports TCP CONNECT only;
-BIND and UDP ASSOCIATE are not implemented. Do not assume otherwise.
+SOCKS5 supports TCP CONNECT only; BIND and UDP ASSOCIATE are not implemented.
+Do not assume otherwise.
 
 ## Architecture
 
@@ -65,7 +67,7 @@ flow and module responsibilities.
 ```bash
 cd ~/proxy-server
 npm install
-npm test          # 115 unit + integration tests
+npm test          # 122 unit + integration tests
 ```
 
 ## Run
@@ -94,7 +96,13 @@ Or in the background:
 ```bash
 scripts/start.sh
 scripts/stop.sh
+scripts/status.sh
 ```
+
+The background scripts and `npm run status` load `data/platform.env` when it
+exists. Use that file for deployment settings such as `SOCKS5_ENABLED`, TLS, LAN
+binding and `TERMUX_WAKE_LOCK`, so boot-time and manual starts behave
+identically.
 
 | Service | Default address |
 |---|---|
@@ -124,6 +132,57 @@ token is shown exactly once; give it to the device that will use the proxy.
 
 If dashboard TLS is enabled, the setup URL and browser URL use `https://`
 instead.
+
+### Termux boot, wake lock and environment
+
+Install the boot hook with:
+
+```bash
+npm run termux:install
+```
+
+This writes `~/.termux/boot/proxy-server` (mode `0700`) and creates
+`data/platform.env` from `config/platform.env.example` if it does not exist
+(mode `0600`). Install the **Termux:Boot** app from F-Droid and open it once, so
+Android runs the hook after boot. The hook invokes `scripts/termux-boot.sh`,
+which sets up the Termux `PATH`, loads the environment file, appends to
+`data/boot.log`, and calls `scripts/start.sh`.
+
+Start and stop from a terminal with:
+
+```bash
+scripts/start.sh       # or npm run start:background
+scripts/stop.sh        # or npm run stop:background
+scripts/status.sh      # or npm run status
+```
+
+While the supervisor is running it holds `termux-wake-lock`; it releases the
+lock on a clean shutdown and `scripts/stop.sh` performs a best-effort unlock
+after a forced stop. Set `TERMUX_WAKE_LOCK=false` in `data/platform.env` to
+disable wake-lock handling. Disable Android battery optimization for Termux;
+Android may still kill background processes. The supervisor restarts crashed
+`proxyd`/`controld` children, but a supervisor killed by Android needs a manual
+or boot restart.
+
+`data/platform.env` uses shell syntax and overrides inherited environment
+variables. `PLATFORM_ENV_FILE` selects another file, and
+`PLATFORM_LOG_MAX_BYTES` (default 5 MiB) controls rotation of
+`data/supervisor.log` and `data/boot.log` at startup. `NODE_BIN` can point at a
+specific Node.js binary.
+
+Example:
+
+```bash
+# data/platform.env
+TERMUX_WAKE_LOCK=true
+SOCKS5_ENABLED=true
+ALLOW_LAN=true
+PROXY_HTTP_HOST=0.0.0.0
+ALLOW_PRIVATE_DESTINATIONS=true
+```
+
+Remove the boot hook with `npm run termux:uninstall`; logs, configuration and
+the database are left in place.
 
 ### Dashboard TLS and remote access
 
@@ -478,6 +537,8 @@ control-plane restarts until retention removes them.
 - login throttling and durable lockout audit events;
 - self-signed certificate generation, key permissions, TLS loading;
 - HTTPS dashboard, HSTS/CSP headers, `Secure` cookies and remote CIDR guards;
+- Termux detection, wake-lock lifecycle, boot-hook installation and permissions,
+  and `bash -n` syntax checks for lifecycle scripts;
 - admin setup/login/logout, session cookies, CSRF enforcement, user CRUD and audit;
 - IPC token auth, auth-state push and proxy snapshots;
 - live connection registry totals, cumulative per-protocol/user aggregation,
@@ -499,13 +560,14 @@ control-plane restarts until retention removes them.
 
 ## Termux notes
 
-- Run `termux-wake-lock` before starting the platform in the background.
+- `npm run termux:install` installs the Termux:Boot hook and creates the private
+  `data/platform.env`; the supervisor holds the wake lock automatically.
 - Disable battery optimization for Termux; Android may still kill background
-  processes.
+  processes. Check `data/boot.log` and `data/supervisor.log` after a reboot.
 - Ports below 1024 need root; the defaults avoid that.
 - `node:sqlite` ships inside Node — no `node-gyp`, no `better-sqlite3` build.
 - `npm run tls:init` needs only Node.js; no OpenSSL binary is required.
-- Termux:Boot integration and service scripts are Phase 9.
+- No root, Docker or native build tools are required for deployment.
 
 ## Project layout
 
@@ -518,19 +580,20 @@ src/control/              Express control plane, API routes, IPC, history sample
 src/db/                   node:sqlite connection, migrations, online backup, repositories
 src/config/               config loader
 src/logging/              pino logger with redaction
+src/platform/             Termux detection and wake-lock manager
 src/shared/               config schema, IP/CIDR helpers, constants, errors
 src/dashboard/public/     hash-routed dashboard, login and setup UI
-scripts/                  supervisor, start/stop, self-signed TLS certificate generator
+scripts/                  supervisor, start/stop/status, Termux boot installer, TLS certificate generator
 tests/                    unit + integration tests
+config/                   default config and the platform.env.example deployment template
 ```
 
 ## Roadmap
 
-Phase 8 is complete: the dashboard supports HTTPS with supplied or
-`node:crypto`-generated certificates, secure cookies/HSTS/CSP hardening, explicit
-TLS-gated remote access, optional client CIDR allowlists, login-lockout audit
-events and transport state in the API/dashboard. Phase 9 is next: Termux boot,
-wake-lock and supervisor deployment integration.
+All planned phases are complete. Phase 9 adds a Termux:Boot installer, a boot
+hook with a private `data/platform.env`, automatic wake-lock acquisition and
+release in the supervisor, lifecycle serialization, startup log rotation and
+`status`/start/stop scripts that share the same environment file.
 
 ## License
 

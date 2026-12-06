@@ -130,7 +130,7 @@ test('dashboard TLS terminates HTTPS, sets security headers and uses secure cook
   assert.equal(status.json.security.tls.enabled, true);
   assert.equal(status.json.security.tls.remote, false);
   assert.equal(status.json.security.client.secure, true);
-  assert.equal(status.json.phase, 8);
+  assert.equal(status.json.phase, 9);
 
   const logout = await request(`${base}/api/auth/logout`, {
     method: 'POST',

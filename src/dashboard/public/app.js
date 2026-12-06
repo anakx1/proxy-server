@@ -4,32 +4,32 @@ const REFRESH_MS = 3000;
 
 const VIEWS = {
   overview: {
-    eyebrow: 'Phase 8 · Operations console',
+    eyebrow: 'Phase 9 · Operations console',
     title: 'Overview',
     subtitle: 'A live view of the control plane, proxy engines and traffic.',
   },
   traffic: {
-    eyebrow: 'Phase 8 · Live traffic',
+    eyebrow: 'Phase 9 · Live traffic',
     title: 'Traffic',
     subtitle: 'Bandwidth history and the connections currently moving through the proxy.',
   },
   analytics: {
-    eyebrow: 'Phase 8 · Durable analytics',
+    eyebrow: 'Phase 9 · Durable analytics',
     title: 'Analytics',
     subtitle: 'Persisted traffic totals, time-bucketed history and per-user breakdowns.',
   },
   users: {
-    eyebrow: 'Phase 8 · Access control',
+    eyebrow: 'Phase 9 · Access control',
     title: 'Proxy users',
     subtitle: 'Issue, rotate and revoke per-device proxy tokens.',
   },
   activity: {
-    eyebrow: 'Phase 8 · Audit trail',
+    eyebrow: 'Phase 9 · Audit trail',
     title: 'Activity',
     subtitle: 'Administrative and security-relevant events recorded by the control plane.',
   },
   backups: {
-    eyebrow: 'Phase 8 · Recovery',
+    eyebrow: 'Phase 9 · Recovery',
     title: 'Backups',
     subtitle: 'Create and download consistent SQLite backups without stopping the proxy.',
   },

@@ -3,7 +3,7 @@
 /**
  * Minimal supervisor: keeps proxyd and controld alive with capped exponential
  * backoff. In Termux this is the process you keep in the foreground (or under
- * nohup) together with termux-wake-lock.
+ * nohup) and it holds the Termux wake lock while the platform is running.
  */
 
 const { spawn } = require('node:child_process');
@@ -11,6 +11,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const { ROOT, RUN_DIR, FILES } = require('../src/shared/constants');
+const { createWakeLockManager } = require('../src/platform/termux');
 
 const ROLES = ['controld', 'proxyd'];
 const MAX_RESTARTS = 20;
@@ -23,6 +24,13 @@ let shuttingDown = false;
 function log(message) {
   console.log(`${new Date().toISOString()} [supervisor] ${message}`);
 }
+
+const wakeLock = createWakeLockManager({
+  onLog(level, message) {
+    if (level === 'debug') return;
+    log(message);
+  },
+});
 
 function pidFile(role) {
   return FILES.pidFor(role);
@@ -100,6 +108,7 @@ function shutdown(signal) {
 }
 
 function cleanup() {
+  wakeLock.release();
   for (const role of ROLES) fs.rmSync(pidFile(role), { force: true });
   fs.rmSync(FILES.supervisorPid, { force: true });
   fs.rmSync(FILES.controlSocket, { force: true });
@@ -111,6 +120,7 @@ function run() {
   fs.writeFileSync(FILES.supervisorPid, `${process.pid}\n`, { mode: 0o600 });
 
   log(`starting (pid ${process.pid})`);
+  wakeLock.acquire();
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('exit', () => {

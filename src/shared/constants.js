@@ -16,7 +16,7 @@ const FILES = Object.freeze({
   pidFor: (role) => path.join(RUN_DIR, `${role}.pid`),
 });
 
-const PHASE = 8;
+const PHASE = 9;
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', 'localhost', '0:0:0:0:0:0:0:1']);
 
 const AUTH = Object.freeze({
